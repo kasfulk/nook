@@ -69,12 +69,13 @@ dials a sibling connection from the same profile and issues `pg_cancel_backend` 
 `KILL QUERY` (MySQL). SQLite has no server-side cancel: it stops between pages and the command's
 answer says exactly that. A cancelled run's state is `cancelled`, never `failed`.
 
-Shipped: a single statement now runs in the background — `dispatch` routes the editor's Run to
-`sql.runAsync` — and the editor paints the running state the design specifies while it is in flight: a
-`.prog` hairline, an `Executing…` pill, and a live `Stop`. `pump_runner` advances the worker each
-frame. Still open: a script of more than one statement, which still calls the blocking `sql.run`
-because the runner streams one statement; making a whole script async (so its running state paints)
-is the mechanism left.
+Shipped: every run from the editor goes through `sql.runAsync` — the worker dials once and streams
+the script's statements in order, reporting `i/n` on the pill, recording one `StatementRun` and one
+history row per statement, and refreshing the catalog when a statement may change the shape — and the
+editor paints the running state the design specifies while it is in flight: a `.prog` hairline, an
+`Executing i/n…` pill, and a live `Stop`. `pump_runner` advances the worker each frame. Still open:
+the right pane's own Run stays blocking, because `show_pane` takes `SplitState` out of the tab for
+the paint; it needs its own register before it can stream.
 
 ## 8. ~~Visual explain plans and a profiler~~ — done
 

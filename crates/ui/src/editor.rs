@@ -3,12 +3,12 @@
 //! under them, the results register [`crate::register`] paints.
 //!
 //! Everything here reads the tab's own `SqlState`: the script it holds, the runs the engine recorded
-//! and the error the failed one carries. A single statement runs in the background — `dispatch`
-//! routes it to `sql.runAsync` and the frame keeps drawing while `pump_runner` advances it — so while
-//! one is in flight the editor paints the design's running state from `runner.running_for_tab`: a
-//! `.prog` hairline, an `Executing…` pill, and a live `Stop` that cancels the job. A multi-statement
-//! script stays blocking on the UI thread (the runner streams one statement), so there is no running
-//! state to show and the `Stop` is painted disabled with the engine's own sentence as its hover text.
+//! and the error the failed one carries. A run goes to the background — `dispatch` routes `sql.run`
+//! to `sql.runAsync` and the frame keeps drawing while `pump_runner` advances it — so while one is in
+//! flight the editor paints the design's running state from `runner.running_for_tab`: a `.prog`
+//! hairline, an `Executing 1/2…` pill that names the statement being read, and a live `Stop` that
+//! cancels the job. `sql.run` itself stays blocking for the control channel and the CLI, which ask
+//! for an answer rather than pages.
 
 use egui::text::LayoutJob;
 use egui::{
@@ -197,7 +197,13 @@ pub fn show(
     let caret = caret_in(&text, state.caret.map_or(0, |caret| caret.index));
 
     let tab_id = session.tabs[tab_index].id;
-    let running_job = session.runner.running_for_tab(tab_id).cloned();
+    // The left pane's own job: a right-pane run shares the tab but not this pane's state, so its
+    // progress must not paint here or enable this Stop.
+    let running_job = session
+        .runner
+        .running_for_tab(tab_id)
+        .filter(|job| !job.right)
+        .cloned();
     layout.toolbar = Some(toolbar(
         ui,
         caret,
@@ -215,9 +221,9 @@ pub fn show(
     // cover the editor it exists to fill.
     crate::ai::band(ui, session, state, tokens);
     layout.popup = sql_area(ui, session, tab_index, state, tokens, &mut layout);
-    // `.prog`: a 2px accent rule along the editor's top edge while a single statement runs in the
-    // background. Gated on the tab's own running job — the same one `toolbar` reads to enable Stop —
-    // so a blocking script or a settled run paints none.
+    // `.prog`: a 2px accent rule along the editor's top edge while a run is in the background.
+    // Gated on the tab's own running job — the same one `toolbar` reads to enable Stop — so a
+    // settled run paints none.
     if running_job.is_some() {
         if let Some(sql) = layout.sql {
             ui.painter().rect_filled(
@@ -336,10 +342,14 @@ pub fn show_pane(
         return layout;
     };
     let caret = caret_in(&split.text, 0);
-    // The right pane has its own editor; a background run belongs to the tab, so the same job is
-    // what Stop would cancel from either side.
+    // The right pane has its own editor and its own jobs: only a `pane: "right"` run is this
+    // toolbar's to report or cancel.
     let tab_id = session.tabs[tab_index].id;
-    let running_job = session.runner.running_for_tab(tab_id).cloned();
+    let running_job = session
+        .runner
+        .running_for_tab(tab_id)
+        .filter(|job| job.right)
+        .cloned();
     layout.toolbar = Some(toolbar(
         ui,
         caret,
@@ -357,8 +367,9 @@ pub fn show_pane(
             // replacing the left pane's.
             params["pane"] = serde_json::Value::String("right".into());
         }
-        // The right pane stays blocking: its rows live in `SplitState`, and `pump` appends to the
-        // tab's own run, so an async run here would land in the wrong pane. Named in `docs/gaps.md`.
+        // The right pane stays blocking: `split` is taken out of the tab for this paint, so a
+        // background run's rows would land while `SplitState` is not reachable. The pane's own
+        // register is the open work named in `docs/gaps.md`.
         if let Err(e) = session.run(command, params) {
             session.log(Level::Warn, e.to_string());
         }
@@ -718,9 +729,19 @@ fn toolbar(
             {
                 actions.command = Some(("sql.runStatement", serde_json::json!({"index": index})));
             }
-            // A single statement is running in the background: say so beside the Stop that ends it.
-            if running_job.is_some() {
-                design::chip(ui, tokens, "Executing…", tokens.text_faint);
+            // A run in flight: say which statement of the script is being read beside the Stop that
+            // ends it.
+            if let Some(job) = running_job {
+                let label = if job.statement_count > 1 {
+                    format!(
+                        "Executing {}/{}…",
+                        job.statement_index + 1,
+                        job.statement_count
+                    )
+                } else {
+                    "Executing…".to_string()
+                };
+                design::chip(ui, tokens, &label, tokens.text_faint);
             }
             // Enabled exactly when there is a background run to stop: the button's own state is the
             // answer to "can I stop this", and it carries the registry's help when it cannot.
@@ -737,8 +758,11 @@ fn toolbar(
             )
             .on_hover_text(match running_job {
                 Some(job) => format!(
-                    "Cancel background run {} ({} rows so far)",
-                    job.id, job.rows
+                    "Cancel background run {} (statement {}/{}, {} rows so far)",
+                    job.id,
+                    job.statement_index + 1,
+                    job.statement_count.max(1),
+                    job.rows
                 ),
                 None => stop_reason().to_string(),
             })
@@ -1220,6 +1244,15 @@ fn failed_note(failed: Option<usize>, count: usize) -> String {
     }
 }
 
+/// Whether a run started from the UI can go to the background.
+///
+/// A script the splitter recognises streams in the background; a parameterised one cannot, because
+/// binding is `sql.run`'s job and `:name` sent raw to the server is a syntax error.
+pub fn should_run_async(sql: &str) -> bool {
+    !nook_engine::cmd::sql::split(sql).is_empty()
+        && nook_engine::sqltext::parameters(sql).is_empty()
+}
+
 /// Run what the frame collected, through the same registry the CLI, MCP and the control channel use.
 fn dispatch(
     ui: &mut Ui,
@@ -1266,14 +1299,15 @@ fn dispatch(
             }
         }
     }
-    // A one-statement run goes to the background: the frame keeps drawing, rows land as they
-    // arrive, and Stop has a job to cancel. A script stays blocking, because the runner streams one
-    // statement — pretending otherwise would drop the rest of it.
+    // A run goes to the background — every statement of the script streams in order — so the frame
+    // keeps drawing, rows land as they arrive, and Stop has a job to cancel. A parameterised script
+    // stays blocking: binding is `sql.run`'s job, and `:name` sent raw to the server is a syntax
+    // error rather than a value.
     let id = match id {
         "sql.run"
             if params["sql"]
                 .as_str()
-                .map(|sql| nook_engine::cmd::sql::split(sql).len() == 1)
+                .map(should_run_async)
                 .unwrap_or(false) =>
         {
             "sql.runAsync"
@@ -1745,9 +1779,9 @@ mod tests {
         time: f64,
         rect: Rect,
     ) -> Frame {
-        // A one-statement run goes to the background, so a test frame has to pump the way the app's
-        // frame does: take whatever the worker sent, and wait for a run that is still going so a
-        // frame after a click paints the result the click asked for.
+        // A run goes to the background, so a test frame has to pump the way the app's frame does:
+        // take whatever the worker sent, and wait for a run that is still going so a frame after a
+        // click paints the result the click asked for.
         let input = {
             let (session, _, _) = pane_state;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1983,7 +2017,10 @@ mod tests {
         // The register's own bands only exist once something has run, and this test measures them.
         let _ = frame(&ctx, &mut world, Vec::new(), 1.0);
         let run = click_hit(&ctx, &mut world, "Run", 1.02);
-        let f = frame(&ctx, &mut world, run, 1.05);
+        let _ = frame(&ctx, &mut world, run, 1.05);
+        // The run is in the background now: the frame that took the click has not drained its
+        // pages, so settle before measuring the register the run fills.
+        let f = settle(&ctx, &mut world, 1.05);
         let toolbar = f.layout.toolbar.unwrap();
         let sql = f.layout.sql.unwrap();
         let strip = f.layout.strip.unwrap();
@@ -2014,7 +2051,9 @@ mod tests {
         let mut world = world("failed", "select 1 as a;\nselect statuss from customers;\n");
         let f = frame(&ctx, &mut world, Vec::new(), 1.0);
         let run = f.hit("Run");
-        let f = frame(&ctx, &mut world, click(run), 1.1);
+        let _ = frame(&ctx, &mut world, click(run), 1.1);
+        // The run goes to the background, so the failure lands on the frame after the click.
+        let f = settle(&ctx, &mut world, 1.1);
         let band = f.layout.band.unwrap_or_else(|| {
             panic!(
                 "the failure did not paint the band: {:#?}",
@@ -2132,41 +2171,49 @@ mod tests {
         assert!(!mark(row(1)), "the statement above carries no marker");
     }
 
-    /// A multi-statement script runs blocking on the UI thread (the runner streams one statement),
-    /// so it never creates a background job and the running state stays off — the contrast to
-    /// [`a_background_run_paints_the_running_state`].
+    /// A script runs in the background as well — the runner streams one statement at a time — so
+    /// the editor paints the running state for it and the pill names the statement in flight.
     #[test]
-    fn a_blocking_script_shows_no_running_state() {
+    fn a_script_runs_in_the_background_too() {
         let ctx = egui::Context::default();
         let tokens = Tokens::of("dark");
-        let mut world = world(
-            "running",
-            "select 1 as a;\nselect statuss from customers;\n",
-        );
-        let _ = frame(&ctx, &mut world, Vec::new(), 1.0);
+        let mut world = world("running", "select 1 as a;\nselect 2 as b;\n");
         let run = click_hit(&ctx, &mut world, "Run", 1.05);
-        let f = frame(&ctx, &mut world, run, 1.2);
-        // No `.prog` hairline: a wide, 2px accent rule along the editor's top edge.
+        let _ = frame(&ctx, &mut world, run, 1.1);
+        // Paint one frame without pumping, so the job is still running.
+        let f = paint(&ctx, &mut world, Vec::new(), 1.2);
+        // The `.prog` hairline: a wide, 2px accent rule along the editor's top edge.
         let sql = f.layout.sql.unwrap();
         assert!(
-            !f.fills.iter().any(|(rect, fill)| *fill == tokens.accent
+            f.fills.iter().any(|(rect, fill)| *fill == tokens.accent
                 && rect.height() <= 2.0
                 && rect.width() > 100.0
                 && rect.top() < sql.top() + 3.0),
-            "the editor paints a progress hairline"
+            "the editor paints a progress hairline while a script runs"
         );
-        // No running chip, no Executing… pill, no running footer.
-        assert!(!f.shows("Executing"));
-        assert!(!f.shows("running"));
-        assert!(!f.shows("Cancel"));
-        // And no error ink anywhere in the toolbar band.
-        let toolbar = f.layout.toolbar.unwrap();
+        // The pill names the statement in flight, and Stop is enabled to end the run.
         assert!(
-            !f.fills.iter().any(|(rect, fill)| *fill == tokens.error_fill
-                && rect.top() > toolbar.top() - 1.0
-                && rect.bottom() < toolbar.bottom() + 1.0),
-            "the toolbar is painted as a failure"
+            f.shows("Executing 1/2"),
+            "the pill names the statement being read"
         );
+        let stop = f.label("Stop");
+        assert!(
+            f.fills
+                .iter()
+                .any(|(rect, fill)| *fill == tokens.panel_high && rect.contains(stop.center())),
+            "Stop is enabled (filled) while a script runs"
+        );
+    }
+
+    /// Parameterised scripts and empty text stay on the blocking path: binding is `sql.run`'s job
+    /// and sending `:name` raw to the server is a syntax error.
+    #[test]
+    fn a_parameterised_script_stays_blocking() {
+        assert!(!should_run_async("select * from t where id = :id"));
+        assert!(!should_run_async("   "));
+        assert!(should_run_async(
+            "create table a (id integer); select * from a;"
+        ));
     }
 
     /// A single statement goes to the background, so while it is in flight the editor paints the
@@ -2711,12 +2758,14 @@ mod tests {
         let index = world.0.active_tab.unwrap();
         let run = click_hit(&ctx, &mut world, "Run", 1.05);
         let _ = frame(&ctx, &mut world, run, 1.2);
+        let _ = settle(&ctx, &mut world, 1.2);
         assert_eq!(tab(&world).sql.results.len(), 2);
         // The user moves to the first result, then runs the same script again.
         world.1.registers.get_mut(&index).unwrap().active = 0;
         let _ = frame(&ctx, &mut world, Vec::new(), 1.3);
         let run = click_hit(&ctx, &mut world, "Run", 1.35);
         let _ = frame(&ctx, &mut world, run, 1.5);
+        let _ = settle(&ctx, &mut world, 1.5);
         assert_eq!(
             world.1.registers[&index].active, 0,
             "a rerun of the same script keeps the tab the user was reading"

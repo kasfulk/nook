@@ -3194,7 +3194,21 @@ impl NookApp {
             self.state.palette_query.clear();
         }
         if run_query {
-            if let Err(e) = self.session.run("sql.run", serde_json::json!({})) {
+            // Cmd+Enter runs what the Run button runs: a script the splitter recognises streams in
+            // the background, a parameterised one stays blocking because binding is `sql.run`'s job.
+            let background = self
+                .session
+                .active_tab()
+                .ok()
+                .filter(|tab| tab.kind == nook_engine::TabKind::Query)
+                .map(|tab| crate::editor::should_run_async(&tab.sql.text))
+                .unwrap_or(false);
+            let id = if background {
+                "sql.runAsync"
+            } else {
+                "sql.run"
+            };
+            if let Err(e) = self.session.run(id, serde_json::json!({})) {
                 self.session.log(Level::Warn, e.to_string());
             }
         }

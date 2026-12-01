@@ -118,6 +118,16 @@ pub struct Register {
     /// its results no longer match the editor, and the editor rebuilds the register when the engine
     /// has run something this stamp does not describe.
     pub script: String,
+    /// The run this register has seen, [`SqlState::run_seq`]: a new value means a new run replaced
+    /// the results, even one still streaming or one that has not recorded a statement yet.
+    run_seq: u64,
+    /// True while the failure of a run whose rows are behind the active tab is what the register is
+    /// showing: the band names the statement that stopped it, so the tab must not drift back to the
+    /// last statement that produced rows until a later run succeeds or the user picks a tab.
+    jumped_to_error: bool,
+    /// The tab the user was reading before the current run opened, so a rerun settles back onto it
+    /// instead of moving under the pointer.
+    restore_active: Option<usize>,
 }
 
 impl Register {
@@ -143,6 +153,51 @@ impl Register {
             active,
             view: previous.map(|previous| previous.view).unwrap_or_default(),
             script: state.ran_script.clone(),
+            run_seq: state.run_seq,
+            jumped_to_error: false,
+            // The register was rebuilt because a run landed: the tab to settle back onto is the one
+            // the user was reading before it, so a rerun cannot move it under the pointer.
+            restore_active: previous.map(|previous| previous.active),
+        }
+    }
+
+    /// Bring the register in line with the run the engine is holding, streaming or settled.
+    ///
+    /// The pump lands pages into `SqlState` while a script runs; without this the register would keep
+    /// painting the previous run's tabs and counts until `Register::from` rebuilt it. A new run opens
+    /// on its first statement and settles back onto the tab the user was reading; a failure takes the
+    /// front the moment it lands, exactly as a settled run's failure does.
+    pub fn sync(&mut self, state: &SqlState, running: bool) {
+        if state.run_seq != self.run_seq {
+            self.run_seq = state.run_seq;
+            if !self.jumped_to_error {
+                self.restore_active = Some(self.active);
+            }
+            self.jumped_to_error = false;
+            self.active = 0;
+        }
+        let count = state.results.len();
+        if let Some(failed) = state.results.iter().rposition(|run| run.error.is_some()) {
+            if !self.jumped_to_error {
+                self.jumped_to_error = true;
+                self.active = failed;
+            }
+            return;
+        }
+        if count == 0 {
+            return;
+        }
+        if running {
+            if !self.jumped_to_error {
+                self.active = count - 1;
+            }
+        } else {
+            // Only a run this register watched stream moves it when it ends: with nothing pending,
+            // the tab is the user's, and a settled frame must not move it back on every repaint.
+            if let Some(restore) = self.restore_active.take() {
+                self.active = restore.min(count - 1);
+            }
+            self.jumped_to_error = false;
         }
     }
 
@@ -276,11 +331,22 @@ pub fn show(
     let id = egui::Id::new(("register", tab_index));
 
     let mut actions = Actions::default();
-    let running_note = session
+    // The left pane's own job: a right-pane run shares the tab but not this register.
+    let running = session
         .runner
         .running_for_tab(tab.id)
-        .map(|job| format!("running · {} rows so far · job {}", job.rows, job.id));
+        .filter(|job| !job.right);
+    let running_note = running.map(|job| {
+        format!(
+            "running · statement {}/{} · {} rows so far · job {}",
+            job.statement_index + 1,
+            job.statement_count.max(1),
+            job.rows,
+            job.id
+        )
+    });
     let sql = &tab.sql;
+    register.sync(sql, running.is_some());
     // Dirty cells read the tab's pending list, which is the same source the data grid paints from.
     let pending = super::grid::dirty_cells(tab);
     let _ = paint(
@@ -321,12 +387,17 @@ pub fn show(
     }
     if actions.rerun {
         let text = session.tabs[tab_index].sql.text.clone();
-        let mut params = serde_json::json!({ "sql": text });
+        let mut params = serde_json::json!({ "sql": text.clone() });
         if let Some(conn) = session.tabs[tab_index].conn {
             params["conn"] = serde_json::json!(session.conns[conn].cfg.id);
         }
-        if let Err(e) = session.run("sql.run", params) {
-            session.log(nook_engine::Level::Error, format!("sql.run: {e}"));
+        let id = if crate::editor::should_run_async(&text) {
+            "sql.runAsync"
+        } else {
+            "sql.run"
+        };
+        if let Err(e) = session.run(id, params) {
+            session.log(nook_engine::Level::Error, format!("{id}: {e}"));
         }
     }
 }
@@ -1757,6 +1828,48 @@ mod tests {
     }
 
     #[test]
+    fn a_run_streams_into_the_register_and_settles_back_where_the_user_was() {
+        let first = state(vec![ok("select 1", 6, 12.0), ok("select 2", 3, 4.0)]);
+        let mut register = Register::from(&first, None);
+        register.sync(&first, false);
+        assert_eq!(register.active, 1);
+        // The user reads the first statement instead of the last.
+        register.active = 0;
+
+        // A rerun opens on its first statement and follows the one in flight.
+        let mut streaming = state(vec![ok("select 1", 6, 12.0)]);
+        streaming.run_seq = 2;
+        register.sync(&streaming, true);
+        assert_eq!(register.active, 0, "a new run opens on its first statement");
+        let mut more = state(vec![ok("select 1", 6, 12.0), ok("select 2", 3, 4.0)]);
+        more.run_seq = 2;
+        register.sync(&more, true);
+        assert_eq!(
+            register.active, 1,
+            "the register follows the statement in flight"
+        );
+        register.sync(&more, false);
+        assert_eq!(
+            register.active, 0,
+            "a rerun settles back onto the tab the user was reading"
+        );
+
+        // The second statement fails while the user is on the first: the failure takes the front.
+        let mut broken = state(vec![ok("select 1", 6, 12.0), failed("select 2", 2.0)]);
+        broken.run_seq = 3;
+        register.sync(&broken, true);
+        assert_eq!(register.active, 1, "the failure is brought to the front");
+        register.sync(&broken, false);
+        assert_eq!(register.active, 1, "the failure stays until a run succeeds");
+
+        // A retry that succeeds returns to where the user was.
+        let mut retry = state(vec![ok("select 1", 6, 12.0), ok("select 2", 3, 4.0)]);
+        retry.run_seq = 4;
+        register.sync(&retry, false);
+        assert_eq!(register.active, 0);
+    }
+
+    #[test]
     fn a_rerun_keeps_the_tab_the_user_was_reading() {
         let three = state(vec![
             ok("select 1", 6, 12.0),
@@ -1767,6 +1880,7 @@ mod tests {
             active: 1,
             view: View::Json,
             script: "select 1; select 2; select 3;".to_owned(),
+            ..Register::default()
         };
         let next = Register::from(&three, Some(&previous));
         assert_eq!(next.active, 1, "the tab must not move under the pointer");

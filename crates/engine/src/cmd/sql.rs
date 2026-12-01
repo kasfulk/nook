@@ -86,7 +86,7 @@ pub fn commands() -> Vec<CommandSpec> {
             .help("The capability: report what this script needs, and run it as a prepared statement when every value is bound."),
         CommandSpec::new("sql.runAsync", "Run in the background", "Query", run_async)
             .params(r#"{"sql":"select * from big","job":true}"#)
-            .help("Same as \"sql.run\", but returns a job id immediately; pages land in the tab as they are read."),
+            .help("Same statements as \"sql.run\", but returns a job id immediately and streams them in order on one connection: pages land in the tab as they are read, the job reports which statement is in flight, and a failure stops the rest. A parameterised script is refused — binding is \"sql.run\"'s job."),
         CommandSpec::new("sql.jobStatus", "Job status", "Query", job_status)
             .params(r#"{"job":3}"#)
             .help("State, rows so far, pages and elapsed time of a background run."),
@@ -184,11 +184,13 @@ fn begin_run(session: &mut Session, ran_script: &str, statements: Vec<String>, r
             if let Some(split) = tab.sql.split.as_mut() {
                 split.results.clear();
                 split.ran_script = ran_script.to_owned();
+                split.run_seq = split.run_seq.wrapping_add(1);
             }
             return;
         }
         if tab.kind == TabKind::Query {
             tab.sql.results.clear();
+            tab.sql.run_seq = tab.sql.run_seq.wrapping_add(1);
             tab.sql.statements = statements;
             tab.sql.ran_script = ran_script.to_owned();
             tab.sql.last_result = None;
@@ -205,7 +207,7 @@ fn begin_run(session: &mut Session, ran_script: &str, statements: Vec<String>, r
 
 /// One statement's result folded into the run's aggregate, the rule `Driver::run_script` uses: the
 /// latest tabular result wins and a statement with no columns adds its affected count to it.
-fn fold(last: &mut ResultSet, rs: &ResultSet) {
+pub(crate) fn fold(last: &mut ResultSet, rs: &ResultSet) {
     if rs.is_tabular() || last.columns.is_empty() {
         let mut notices = std::mem::take(&mut last.notices);
         notices.extend(rs.notices.iter().cloned());
@@ -320,7 +322,7 @@ fn run_and_record(
 /// catalog — an open data tab planning an edit, the tree, the inspector — would otherwise describe
 /// the old shape until someone refreshed by hand. One helper so no run path can forget it: the
 /// statement funnel `run_and_record` and the atomic run both call it.
-fn refresh_if_the_shape_changed(session: &mut Session, conn: usize, statement: &str) {
+pub(crate) fn refresh_if_the_shape_changed(session: &mut Session, conn: usize, statement: &str) {
     if may_change_the_shape(statement) {
         let _ = super::refresh_catalog(session, conn);
     }
@@ -1187,7 +1189,12 @@ fn stop(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
         return cancel_job(session, p);
     }
     let tab = session.active_tab()?.id;
-    let running = session.runner.running_for_tab(tab).map(|j| j.id);
+    let right = pane_is_right(p);
+    let running = session
+        .runner
+        .running_for_tab(tab)
+        .filter(|job| job.right == right)
+        .map(|j| j.id);
     match running {
         Some(id) => {
             let mut map = p.raw().clone();
@@ -1196,8 +1203,8 @@ fn stop(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
             cancel_job(session, &params)
         }
         None => Err(Error::config(
-            "nothing is running in the background on this tab; a run started with \"sql.run\" \
-             cannot be interrupted — use \"sql.runAsync\" for a statement that may take a while",
+            "nothing is running in the background on this pane; a run started with \"sql.run\" \
+             cannot be interrupted — use \"sql.runAsync\" for a script that may take a while",
         )),
     }
 }
@@ -1231,8 +1238,20 @@ fn job_status(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
 /// thread, so a refusal is the caller's error rather than a job that fails a second later.
 fn run_async(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let sql = sql_from_params_or_editor(session, p)?;
+    // A parameterised script runs through `sql.run`, which binds its placeholders on the server; the
+    // worker streams statements and has no binding step, so `:email` would reach the server raw.
+    if !sqltext::parameters(&sql).is_empty() {
+        return Err(Error::config(
+            "a parameterised script must run through \"sql.run\", which binds its placeholders; \
+             \"sql.runAsync\" streams statements and cannot bind them",
+        ));
+    }
     let index = session.resolve_conn(p)?;
     let cfg = crate::cmd::dial_config(&session.conns[index].cfg)?;
+    let statements = split(&sql);
+    if statements.is_empty() {
+        return Err(Error::config("there is no statement to run"));
+    }
     let limit = match p.int_opt("limit", 0) {
         n if n > 0 => n.clamp(1, 5_000_000) as usize,
         _ => session.settings.max_rows,
@@ -1242,10 +1261,11 @@ fn run_async(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
         _ => 1_000,
     };
     let tab = session.active_tab().ok().map(|t| t.id);
-    begin_run(session, &sql, split(&sql), pane_is_right(p));
+    let right = pane_is_right(p);
+    begin_run(session, &sql, statements.clone(), right);
     let id = session
         .runner
-        .start(cfg, sql.clone(), limit, page_rows, tab);
+        .start(cfg, sql.clone(), statements, limit, page_rows, tab, right);
     session.log(
         Level::Info,
         format!("background run {id} started; the editor stays usable"),

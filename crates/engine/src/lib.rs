@@ -498,6 +498,9 @@ pub struct SqlState {
     pub ran_script: String,
     /// One entry per statement of the last run, in run order. The next run replaces them.
     pub results: Vec<StatementRun>,
+    /// A run counter, bumped by every run that opens the tab (`begin_run`), so the register can
+    /// tell a new run from a streaming one even while the statement list is still empty.
+    pub run_seq: u64,
     pub history_cursor: Option<usize>,
     /// The table a result became editable against (`grid.editQueryResult`), when one was resolved:
     /// the statement index it belongs to and the key the writes are keyed by. `None` is the normal
@@ -521,6 +524,8 @@ pub struct SplitState {
     pub text: String,
     pub ran_script: String,
     pub results: Vec<StatementRun>,
+    /// The same counter as [`SqlState::run_seq`], for the right pane's own runs.
+    pub run_seq: u64,
 }
 
 /// A query result that `grid.editQueryResult` made writable, and why it is safe to.
@@ -1180,7 +1185,10 @@ impl Session {
         let messages = self.runner.drain();
         let mut changed = 0;
         for (id, message) in messages {
-            let tab_id = self.runner.job(id).and_then(|j| j.tab);
+            let Some(job) = self.runner.job(id) else {
+                continue;
+            };
+            let (tab_id, conn_id, right) = (job.tab, job.conn.clone(), job.right);
             let Some(tab_id) = tab_id else { continue };
             let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) else {
                 // The tab was closed mid-run. The job still finishes; nobody is watching it.
@@ -1188,21 +1196,56 @@ impl Session {
             };
             changed += 1;
             match message {
-                crate::runner::Message::Page(page) => {
-                    append_page(&mut self.tabs[index], page);
+                crate::runner::Message::StatementStarted {
+                    index: nth,
+                    statement,
+                } => begin_statement(&mut self.tabs[index], nth, statement, right),
+                crate::runner::Message::Page { index: nth, page } => {
+                    append_page(&mut self.tabs[index], nth, page, right);
                 }
-                crate::runner::Message::Done {
+                crate::runner::Message::StatementDone { index: nth, result } => {
+                    let done = finish_statement(&mut self.tabs[index], nth, result, right);
+                    if let Some((statement, elapsed_ms, rows)) = done {
+                        let conn_name = self
+                            .conns
+                            .iter()
+                            .find(|c| c.cfg.id == conn_id)
+                            .map(|c| c.cfg.name.clone())
+                            .unwrap_or_else(|| conn_id.clone());
+                        self.remember(crate::HistoryEntry {
+                            conn: conn_name,
+                            sql: statement.clone(),
+                            ok: true,
+                            elapsed_ms,
+                            rows,
+                            at: crate::jobs::now(),
+                        });
+                        // The same post-statement rule the blocking path follows: a statement that
+                        // may have changed the shape of the database re-reads the catalog.
+                        if let Some(conn) = self.conns.iter().position(|c| c.cfg.id == conn_id) {
+                            crate::cmd::sql::refresh_if_the_shape_changed(self, conn, &statement);
+                        }
+                    }
+                }
+                crate::runner::Message::Done { .. } => {
+                    // Timing and state landed through the statement messages; `Done` only marks the
+                    // run closed, and its `affected` is already folded per statement.
+                }
+                crate::runner::Message::Failed {
+                    index: nth,
+                    error,
                     elapsed_ms,
-                    affected,
-                } => {
-                    finish_run(&mut self.tabs[index], elapsed_ms, affected, None);
-                }
-                crate::runner::Message::Failed(error) => {
-                    finish_run(&mut self.tabs[index], 0.0, 0, Some(error));
-                }
-                crate::runner::Message::Cancelled => {
-                    finish_run(&mut self.tabs[index], 0.0, 0, Some("cancelled".to_string()));
-                }
+                } => fail_run(&mut self.tabs[index], nth, error, elapsed_ms, right),
+                crate::runner::Message::Cancelled {
+                    index: nth,
+                    elapsed_ms,
+                } => fail_run(
+                    &mut self.tabs[index],
+                    nth,
+                    "cancelled".to_string(),
+                    elapsed_ms,
+                    right,
+                ),
             }
         }
         changed
@@ -1232,76 +1275,154 @@ impl Session {
     }
 }
 
-/// Append a page to the statement run the tab is watching, creating that run on the first page.
-///
-/// The run in progress is one `StatementRun` whose `result` grows: the register paints a live row
-/// count from `result.row_count()`, and nothing in the UI needs a second "still loading" shape.
-fn append_page(tab: &mut Tab, page: ResultSet) {
-    if tab.kind != TabKind::Query {
-        return;
-    }
-    let sql = &mut tab.sql;
-    let run = match sql.results.last_mut() {
-        Some(run) if run.error.is_none() => run,
-        _ => {
-            sql.results.push(StatementRun {
-                statement: String::new(),
-                result: Some(ResultSet::default()),
-                elapsed_ms: 0.0,
-                error: None,
-            });
-            // `push` above guarantees a last entry.
-            match sql.results.last_mut() {
-                Some(run) => run,
-                None => return,
-            }
-        }
-    };
-    let target = run.result.get_or_insert_with(ResultSet::default);
-    if target.columns.is_empty() {
-        target.columns = page.columns.clone();
-        target.column_types = page.column_types.clone();
-    }
-    target.rows.extend(page.rows);
-    target.truncated |= page.truncated;
-    target.notices.extend(page.notices);
-    sql.last_result = Some(target.clone());
-    sql.elapsed_ms = target.elapsed_ms;
-}
-
-/// Stop the run the tab is watching: stamp the timing, or the failure, on its last entry.
-fn finish_run(tab: &mut Tab, elapsed_ms: f64, affected: u64, error: Option<String>) {
-    if tab.kind != TabKind::Query {
-        return;
-    }
-    let sql = &mut tab.sql;
-    // A run that failed before its first page never created an entry, and a failure the user cannot
-    // see is the worst kind: create it here so the register has something to paint.
-    if sql.results.is_empty() {
-        sql.results.push(StatementRun {
-            statement: sql.ran_script.clone(),
+/// Open statement `index`'s slot in a run list, growing the list as the worker's indexes arrive.
+fn run_slot(runs: &mut Vec<StatementRun>, index: usize) -> &mut StatementRun {
+    while runs.len() <= index {
+        runs.push(StatementRun {
+            statement: String::new(),
             result: None,
-            elapsed_ms,
+            elapsed_ms: 0.0,
             error: None,
         });
     }
-    let Some(run) = sql.results.last_mut() else {
+    &mut runs[index]
+}
+
+/// The run list a page lands in: the left pane's runs for the editor tab, the right pane's own
+/// runs when the job came from the pane's `Run`.
+fn job_runs(tab: &mut Tab, right: bool) -> Option<&mut Vec<StatementRun>> {
+    if tab.kind != TabKind::Query {
+        return None;
+    }
+    if right {
+        Some(&mut tab.sql.split.as_mut()?.results)
+    } else {
+        Some(&mut tab.sql.results)
+    }
+}
+
+/// Record that statement `index` started: its slot is named and its previous result cleared.
+fn begin_statement(tab: &mut Tab, index: usize, statement: String, right: bool) {
+    let Some(runs) = job_runs(tab, right) else {
         return;
     };
-    run.elapsed_ms = elapsed_ms;
-    if let Some(target) = run.result.as_mut() {
-        target.affected += affected;
-        target.elapsed_ms = elapsed_ms;
+    let run = run_slot(runs, index);
+    run.statement = statement;
+    run.result = None;
+    run.elapsed_ms = 0.0;
+    run.error = None;
+}
+
+/// Append a page to statement `index`'s result, creating the run on the first page.
+///
+/// The run in progress is one `StatementRun` whose `result` grows: the register paints a live row
+/// count from `result.row_count()`, and the grid paints the left pane's `last_result`, so nothing
+/// in the UI needs a second "still loading" shape.
+fn append_page(tab: &mut Tab, index: usize, page: ResultSet, right: bool) {
+    let grid_copy = {
+        let Some(runs) = job_runs(tab, right) else {
+            return;
+        };
+        let run = run_slot(runs, index);
+        let target = run.result.get_or_insert_with(ResultSet::default);
+        if target.columns.is_empty() {
+            target.columns = page.columns.clone();
+            target.column_types = page.column_types.clone();
+        }
+        target.rows.extend(page.rows);
+        target.truncated |= page.truncated;
+        target.notices.extend(page.notices);
+        if page.elapsed_ms > 0.0 {
+            target.elapsed_ms = page.elapsed_ms;
+        }
+        if right {
+            None
+        } else {
+            Some(target.clone())
+        }
+    };
+    if let Some(grid) = grid_copy {
+        tab.sql.elapsed_ms = grid.elapsed_ms;
+        tab.sql.last_result = Some(grid);
     }
-    match error {
-        Some(e) => run.error = Some(e),
-        None => {
-            if let Some(target) = run.result.as_ref() {
-                sql.last_result = Some(target.clone());
-            }
+}
+
+/// Re-derive the left pane's aggregate — `last_result` and the elapsed sum — from the run slots.
+/// `None` when no statement has produced a result yet, so a run that has only streamed a failure
+/// cannot replace the rows on screen with an empty table.
+fn refold(sql: &mut SqlState) {
+    let mut so_far = ResultSet::default();
+    let mut any = false;
+    for run in sql.results.iter() {
+        if let Some(result) = run.result.as_ref() {
+            any = true;
+            crate::cmd::sql::fold(&mut so_far, result);
         }
     }
+    if any {
+        sql.last_result = Some(so_far);
+    }
     sql.elapsed_ms = sql.total_ms();
+}
+
+/// Land a statement's terminal facts — columns, affected count, timing — then re-fold the pane's
+/// aggregate from the slots. Returns what the history entry needs: statement text, wall time, rows.
+///
+/// Rows arrive as pages and columns/affected arrive here: letting `fold` add the page's `affected`
+/// again would double-count, so only the statement's non-row facts are merged in.
+fn finish_statement(
+    tab: &mut Tab,
+    index: usize,
+    result: ResultSet,
+    right: bool,
+) -> Option<(String, f64, usize)> {
+    let (statement, elapsed_ms, rows) = {
+        let runs = job_runs(tab, right)?;
+        let run = run_slot(runs, index);
+        let elapsed_ms = result.elapsed_ms;
+        let affected = result.affected;
+        let truncated = result.truncated;
+        let last_insert_id = result.last_insert_id;
+        let columns = result.columns;
+        let column_types = result.column_types;
+        let notices = result.notices;
+        let mut merged = run.result.take().unwrap_or_default();
+        if merged.columns.is_empty() {
+            merged.columns = columns;
+            merged.column_types = column_types;
+        }
+        merged.affected = affected;
+        merged.truncated |= truncated;
+        merged.notices.extend(notices);
+        merged.elapsed_ms = elapsed_ms;
+        if last_insert_id.is_some() {
+            merged.last_insert_id = last_insert_id;
+        }
+        let rows = merged.row_count();
+        run.result = Some(merged);
+        run.elapsed_ms = elapsed_ms;
+        run.error = None;
+        (run.statement.clone(), elapsed_ms, rows)
+    };
+    if !right && tab.kind == TabKind::Query {
+        refold(&mut tab.sql);
+    }
+    Some((statement, elapsed_ms, rows))
+}
+
+/// Stop statement `index`'s run with the worker's message and re-fold the pane's aggregate.
+fn fail_run(tab: &mut Tab, index: usize, error: String, elapsed_ms: f64, right: bool) {
+    {
+        let Some(runs) = job_runs(tab, right) else {
+            return;
+        };
+        let run = run_slot(runs, index);
+        run.elapsed_ms = elapsed_ms;
+        run.error = Some(error);
+    }
+    if !right && tab.kind == TabKind::Query {
+        refold(&mut tab.sql);
+    }
 }
 
 fn default_snippets() -> Vec<Snippet> {

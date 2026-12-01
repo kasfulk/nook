@@ -110,6 +110,105 @@ fn the_run_is_visible_as_running_before_it_is_done() {
 }
 
 #[test]
+fn a_script_streams_one_run_per_statement() {
+    let mut f = Fixture::new("script");
+    let script = "CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT); \
+                  INSERT INTO big (v) VALUES ('x'), ('y'); \
+                  SELECT * FROM big ORDER BY id;";
+    let job = f.run("sql.runAsync", json!({ "sql": script }))["job"]
+        .as_u64()
+        .expect("a job id");
+    let done = f.settle(job);
+    assert_eq!(done["state"], json!("done"), "{done}");
+    assert_eq!(done["statement_count"], json!(3), "{done}");
+
+    let tab = f.session.active_tab().expect("a tab");
+    assert_eq!(tab.sql.results.len(), 3, "one run per statement");
+    assert_eq!(
+        tab.sql.results[0].statement,
+        "CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT);"
+    );
+    assert!(tab.sql.results[0].error.is_none());
+    assert_eq!(
+        tab.sql.results[1].result.as_ref().map(|r| r.affected),
+        Some(2)
+    );
+    let last = tab.sql.results[2].result.as_ref().expect("rows landed");
+    assert_eq!(last.row_count(), 2);
+    assert_eq!(last.columns, vec!["id".to_string(), "v".to_string()]);
+    let total = tab.sql.last_result.as_ref().expect("the aggregate");
+    assert_eq!(total.row_count(), 2);
+}
+
+#[test]
+fn a_script_writes_one_history_row_per_statement() {
+    let mut f = Fixture::new("scripthistory");
+    let script = "SELECT 1 AS a; SELECT 2 AS b;";
+    // The blocking path writes one entry per statement; the background one must not silently skip
+    // the history the user expects to find in `sql.history`. The fixture's config directory is
+    // shared with every other test in this binary (and with earlier runs), so count this process's
+    // own two statements before and after.
+    let mine = |history: &[nook_engine::HistoryEntry]| {
+        history
+            .iter()
+            .filter(|h| {
+                h.ok && (h.sql.contains("SELECT 1 AS a") || h.sql.contains("SELECT 2 AS b"))
+            })
+            .count()
+    };
+    let before = mine(&f.session.history);
+    let job = f.run("sql.runAsync", json!({ "sql": script }))["job"]
+        .as_u64()
+        .expect("a job id");
+    let done = f.settle(job);
+    assert_eq!(done["state"], json!("done"), "{done}");
+    assert_eq!(mine(&f.session.history), before + 2);
+}
+
+#[test]
+fn a_failed_statement_stops_the_script_and_keeps_the_earlier_result() {
+    let mut f = Fixture::new("scriptfail");
+    let job = f.run(
+        "sql.runAsync",
+        json!({ "sql": "SELECT 1 AS a; SELECT * FROM nope; SELECT 2 AS b;" }),
+    )["job"]
+        .as_u64()
+        .expect("a job id");
+    let done = f.settle(job);
+    assert_eq!(done["state"], json!("failed"), "{done}");
+    assert_eq!(done["statement_index"], json!(1), "{done}");
+
+    let tab = f.session.active_tab().expect("a tab");
+    assert_eq!(tab.sql.results.len(), 2, "the third statement never ran");
+    assert_eq!(
+        tab.sql.results[0].result.as_ref().map(|r| r.row_count()),
+        Some(1),
+        "the statement before the failure keeps its rows"
+    );
+    let error = tab.sql.error().unwrap_or_default();
+    assert!(error.contains("nope"), "{error}");
+}
+
+#[test]
+fn a_parameterised_or_empty_script_is_refused_before_a_job_starts() {
+    let mut f = Fixture::new("refuseasync");
+    let message = f.refuse(
+        "sql.runAsync",
+        json!({ "sql": "SELECT * FROM t WHERE id = :id" }),
+    );
+    assert!(message.contains("parameterised"), "{message}");
+    // A comments-only script trims to something non-empty but splits to nothing, and the editor's
+    // text is non-empty too, so this is the split check answering rather than the "nothing to run"
+    // fallback in `sql_from_params_or_editor`.
+    let message = f.refuse("sql.runAsync", json!({ "sql": "-- just a note" }));
+    assert!(message.contains("no statement"), "{message}");
+    assert!(
+        f.session.runner.jobs().next().is_none(),
+        "a refused script leaves no job behind"
+    );
+}
+
+#[test]
 fn a_job_that_does_not_exist_is_not_found() {
     let mut f = Fixture::new("missing");
     let message = f.refuse("sql.jobStatus", json!({ "job": 9999 }));

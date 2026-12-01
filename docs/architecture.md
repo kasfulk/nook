@@ -180,15 +180,19 @@ process table. This is the pre-existing path for SSH and database passwords too,
 
 ## Known design choices and their ceilings
 
-- **A single statement runs in the background; a script blocks.** `dispatch` routes a one-statement
-  `sql.run` to `sql.runAsync`, so the frame keeps drawing, rows land as they are read, and `Stop` has
-  a running job to cancel — the editor paints that state (a `.prog` hairline, an `Executing…` pill, a
-  live `Stop`) from `runner.running_for_tab`. A script of more than one statement still calls the
-  blocking `sql.run`, because the runner streams one statement and pretending otherwise would drop the
-  rest; there is no running state to paint and `Stop` sits disabled. Making a whole script async is
-  the open work named in `docs/gaps.md` §7. The pane never paints a spinner of its own: it shows the
-  run's live row count, the same number the register's note shows, because two places describing one
-  run differently is the failure this avoids.
+- **Every editor run is in the background; the worker streams the script.** `dispatch` routes
+  `sql.run` to `sql.runAsync`, so the frame keeps drawing, pages land as they are read, and `Stop` has
+  a running job to cancel — the editor paints that state (a `.prog` hairline, an `Executing i/n…`
+  pill naming the statement in flight, a live `Stop`) from `runner.running_for_tab`. The worker dials
+  once and runs the statement list in order, sending `StatementStarted`, `Page` and `StatementDone`
+  per statement: the tab records one `StatementRun` each, the same shape a blocking run leaves,
+  history gets one row per statement, and a statement that may change the shape refreshes the
+  catalog. A failure stops the remaining statements and the failed slot carries the message. A
+  parameterised script stays blocking: binding is `sql.run`'s job, and `:name` sent raw to the server
+  is a syntax error. `sql.run` itself stays blocking for the control channel and the CLI, which ask
+  for an answer rather than pages. The pane never paints a spinner of its own: it shows the run's
+  live row count, the same number the register's note shows, because two places describing one run
+  differently is the failure this avoids.
 - **Cancel needs a second connection.** A server cannot be asked to cancel the statement the only
   connection is busy executing, so `Runner::cancel` dials a sibling from the same profile (password
   included, via `dial_config`) and issues `pg_cancel_backend` / `KILL QUERY`. SQLite has no such call:
@@ -196,10 +200,10 @@ process table. This is the pre-existing path for SSH and database passwords too,
 - **A server-side cancel is `Cancelled`, not `Failed`.** Postgres answers a cancelled statement with
   an error; the worker's own flag is the only thing that knows the user asked, so the flag decides
   the verdict.
-- **A background run's pages land in one `StatementRun` that grows.** There is no second result type:
-  `SqlState::results[..].result` gains rows, and the register paints its `row_count()` live. The
-  ceiling is that the rows still accumulate in memory, bounded by `max_rows` — streaming to disk is
-  phase 5's `export.stream`.
+- **A background run's pages land in one `StatementRun` per statement, growing as they arrive.**
+  There is no second result type: `SqlState::results[index].result` gains rows, and the register
+  paints each statement's row count live. The ceiling is that rows still accumulate in memory,
+  bounded by `max_rows` per statement — streaming to disk is phase 5's `export.stream`.
 - **The plan view is offered only when the tab has a plan.** `sql.explainVisual` normalises each
   engine's own output (`FORMAT JSON` on Postgres and MySQL, the `(id, parent, detail)` rows on
   SQLite) into `nook_model::plan::Plan`; the UI parses nothing. The ceiling is a tree, not a flame

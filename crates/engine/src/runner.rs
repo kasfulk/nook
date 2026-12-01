@@ -54,6 +54,12 @@ pub struct Job {
     pub started: Instant,
     /// The tab the pages land in. A job whose tab was closed still finishes; its pages are dropped.
     pub tab: Option<u64>,
+    /// The statement being read right now, zero-based.
+    pub statement_index: usize,
+    /// How many statements the script holds.
+    pub statement_count: usize,
+    /// Whether the pages land in the tab's right pane (`pane: "right"`).
+    pub right: bool,
 }
 
 impl Job {
@@ -66,19 +72,46 @@ impl Job {
             "error": match &self.state { JobState::Failed(e) => Some(e.clone()), _ => None },
             "rows": self.rows,
             "pages": self.pages,
+            "statement_index": self.statement_index,
+            "statement_count": self.statement_count,
             "elapsed_ms": (self.elapsed_ms * 100.0).round() / 100.0,
         })
     }
 }
 
 /// What the worker sends back. Pages arrive as they are read, which is what makes "rows appear
-/// immediately" true without a second result type.
+/// immediately" true without a second result type. The statement events say which run slot a page
+/// belongs to, so a script streams one entry per statement exactly as `sql.run` records one.
 #[derive(Debug)]
 pub enum Message {
-    Page(ResultSet),
-    Done { elapsed_ms: f64, affected: u64 },
-    Failed(String),
-    Cancelled,
+    StatementStarted {
+        index: usize,
+        statement: String,
+    },
+    Page {
+        index: usize,
+        page: ResultSet,
+    },
+    /// The statement's terminal facts — columns, affected count, timing — with no rows: those
+    /// arrived as pages. Sending it even for an empty result keeps a zero-row `SELECT`'s column
+    /// headers and a DDL statement's affected count.
+    StatementDone {
+        index: usize,
+        result: ResultSet,
+    },
+    Done {
+        elapsed_ms: f64,
+        affected: u64,
+    },
+    Failed {
+        index: usize,
+        error: String,
+        elapsed_ms: f64,
+    },
+    Cancelled {
+        index: usize,
+        elapsed_ms: f64,
+    },
 }
 
 struct Slot {
@@ -116,13 +149,18 @@ impl Runner {
 
     /// Start a job on its own connection. `cfg` must already carry its password: the keychain is
     /// read on the calling thread, never on a worker that cannot report what went wrong.
+    /// `statements` is the script already split, so the worker runs the same list the caller
+    /// validated, and the connection is dialled once for all of them — `sql.run`'s own rule.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         &mut self,
         cfg: ConnectionConfig,
         sql: String,
+        statements: Vec<String>,
         limit: usize,
         page_rows: usize,
         tab: Option<u64>,
+        right: bool,
     ) -> u64 {
         let id = self.next;
         self.next += 1;
@@ -130,7 +168,7 @@ impl Runner {
         let pid = Arc::new(AtomicUsize::new(0));
         let job = Job {
             id,
-            sql: sql.clone(),
+            sql,
             conn: cfg.id.clone(),
             state: JobState::Running,
             rows: 0,
@@ -138,6 +176,9 @@ impl Runner {
             elapsed_ms: 0.0,
             started: Instant::now(),
             tab,
+            statement_index: 0,
+            statement_count: statements.len(),
+            right,
         };
         self.slots.insert(
             id,
@@ -155,22 +196,30 @@ impl Runner {
                 cancel: &cancel,
                 pid: &pid,
             };
-            let terminal = match work(&cfg, &sql, limit, page_rows, &report) {
-                Ok(rs) => Message::Done {
-                    elapsed_ms: rs.elapsed_ms,
-                    affected: rs.affected,
+            let terminal = match work(&cfg, &statements, limit, page_rows, &report) {
+                Ok((elapsed_ms, affected)) => Message::Done {
+                    elapsed_ms,
+                    affected,
                 },
-                Err(Error::Canceled) => Message::Cancelled,
+                Err(WorkError {
+                    index,
+                    elapsed_ms,
+                    error: Error::Canceled,
+                }) => Message::Cancelled { index, elapsed_ms },
                 // A server-side cancel arrives as an error, not as our flag: Postgres says
                 // "canceling statement due to user request", MySQL says the query was interrupted.
-                // The flag is the only thing that knows the user asked, so it decides the verdict —
-                // otherwise a Stop would be reported as a failure, which is the opposite of what the
-                // user did.
-                Err(e) if cancel.load(Ordering::SeqCst) => {
-                    let _ = e;
-                    Message::Cancelled
-                }
-                Err(e) => Message::Failed(e.to_string()),
+                // The flag is the only thing that knows the user asked, so `work` maps both cases
+                // to `Canceled` itself — otherwise a Stop would be reported as a failure, which is
+                // the opposite of what the user did.
+                Err(WorkError {
+                    index,
+                    elapsed_ms,
+                    error,
+                }) => Message::Failed {
+                    index,
+                    error: error.to_string(),
+                    elapsed_ms,
+                },
             };
             let _ = tx.send((id, terminal));
         });
@@ -208,16 +257,22 @@ impl Runner {
         while let Ok((id, msg)) = self.rx.try_recv() {
             if let Some(slot) = self.slots.get_mut(&id) {
                 match &msg {
-                    Message::Page(rs) => {
-                        slot.job.rows += rs.row_count();
+                    Message::StatementStarted { index, .. } => {
+                        slot.job.statement_index = *index;
+                    }
+                    Message::Page { page, .. } => {
+                        slot.job.rows += page.row_count();
                         slot.job.pages += 1;
                     }
+                    Message::StatementDone { .. } => {}
                     Message::Done { elapsed_ms, .. } => {
                         slot.job.state = JobState::Done;
                         slot.job.elapsed_ms = *elapsed_ms;
                     }
-                    Message::Failed(e) => slot.job.state = JobState::Failed(e.clone()),
-                    Message::Cancelled => slot.job.state = JobState::Cancelled,
+                    Message::Failed { error, .. } => {
+                        slot.job.state = JobState::Failed(error.clone());
+                    }
+                    Message::Cancelled { .. } => slot.job.state = JobState::Cancelled,
                 }
                 if !slot.job.state.is_running() {
                     slot.job.elapsed_ms = slot.job.started.elapsed().as_secs_f64() * 1000.0;
@@ -270,14 +325,23 @@ struct Report<'a> {
     pid: &'a Arc<AtomicUsize>,
 }
 
-/// The worker's whole job: dial, run, send pages until the read ends or the flag is set.
+/// The statement that ended a worker, and why. `elapsed_ms` is wall time, so a failure the driver
+/// never timed still lands on the register with a real duration.
+struct WorkError {
+    index: usize,
+    elapsed_ms: f64,
+    error: Error,
+}
+
+/// The worker's whole job: dial once, then run each statement in order, sending pages until the
+/// read ends or the flag is set. One connection for the whole script, the rule `sql.run` follows.
 fn work(
     cfg: &ConnectionConfig,
-    sql: &str,
+    statements: &[String],
     limit: usize,
     page_rows: usize,
     report: &Report<'_>,
-) -> Result<ResultSet> {
+) -> std::result::Result<(f64, u64), WorkError> {
     let Report {
         tx,
         id,
@@ -285,32 +349,85 @@ fn work(
         pid,
     } = report;
     let id = *id;
-    let mut driver = nook_drivers::open(cfg)?;
+    let started = Instant::now();
+    let mut driver = nook_drivers::open(cfg).map_err(|error| WorkError {
+        index: 0,
+        elapsed_ms: 0.0,
+        error,
+    })?;
     if let Some(p) = driver.backend_pid() {
         pid.store(p as usize, Ordering::SeqCst);
     }
-    let mut sent = 0usize;
-    let mut cancelled = false;
-    let result = {
-        let mut sink = |rs: ResultSet| -> bool {
-            if cancel.load(Ordering::SeqCst) {
-                cancelled = true;
-                return false;
-            }
-            sent += rs.row_count();
-            let _ = tx.send((id, Message::Page(rs)));
-            sent < limit
+    let mut affected = 0u64;
+    for (index, statement) in statements.iter().enumerate() {
+        // The flag is checked before the statement, not only inside the sink: a Stop clicked
+        // between two statements has to stop the script, not just the statement being read.
+        if cancel.load(Ordering::SeqCst) {
+            return Err(WorkError {
+                index,
+                elapsed_ms: 0.0,
+                error: Error::Canceled,
+            });
+        }
+        let _ = tx.send((
+            id,
+            Message::StatementStarted {
+                index,
+                statement: statement.clone(),
+            },
+        ));
+        let statement_started = Instant::now();
+        let mut sent = 0usize;
+        let mut cancelled = false;
+        let outcome = {
+            let mut sink = |rs: ResultSet| -> bool {
+                if cancel.load(Ordering::SeqCst) {
+                    cancelled = true;
+                    return false;
+                }
+                sent += rs.row_count();
+                let _ = tx.send((id, Message::Page { index, page: rs }));
+                sent < limit
+            };
+            driver.run_stream(statement, limit, page_rows, &mut sink)
         };
-        driver.run_stream(sql, limit, page_rows, &mut sink)?
-    };
-    if cancelled {
-        return Err(Error::Canceled);
+        let elapsed_ms = statement_started.elapsed().as_secs_f64() * 1000.0;
+        let mut result = match outcome {
+            Ok(result) => result,
+            Err(e) => {
+                let error = if cancelled || cancel.load(Ordering::SeqCst) {
+                    Error::Canceled
+                } else {
+                    e
+                };
+                return Err(WorkError {
+                    index,
+                    elapsed_ms,
+                    error,
+                });
+            }
+        };
+        if cancelled || cancel.load(Ordering::SeqCst) {
+            return Err(WorkError {
+                index,
+                elapsed_ms,
+                error: Error::Canceled,
+            });
+        }
+        affected += result.affected;
+        // A driver with no paging sends its rows back in the result; hand them over now, once, and
+        // clear them so the statement's terminal message cannot land a second copy.
+        if sent == 0 && !result.rows.is_empty() {
+            let page = result.clone();
+            let _ = tx.send((id, Message::Page { index, page }));
+        }
+        result.rows.clear();
+        if result.elapsed_ms <= 0.0 {
+            result.elapsed_ms = elapsed_ms;
+        }
+        let _ = tx.send((id, Message::StatementDone { index, result }));
     }
-    // A driver with no paging sends its rows back in the result; hand them over now, once.
-    if sent == 0 && !result.rows.is_empty() {
-        let _ = tx.send((id, Message::Page(result.clone())));
-    }
-    Ok(result)
+    Ok((started.elapsed().as_secs_f64() * 1000.0, affected))
 }
 
 #[cfg(test)]
@@ -332,7 +449,15 @@ mod tests {
     fn a_job_that_has_not_connected_yet_cancels_without_a_pid() {
         let mut runner = Runner::new();
         let cfg = ConnectionConfig::parse("sqlite:/tmp/nook-runner-test.db").expect("parses");
-        let id = runner.start(cfg.clone(), "select 1".into(), 10, 10, None);
+        let id = runner.start(
+            cfg.clone(),
+            "select 1".into(),
+            vec!["select 1".into()],
+            10,
+            10,
+            None,
+            false,
+        );
         // The worker may or may not have connected by now; either way the flag is set and the
         // answer names the granularity rather than lying about a backend cancel.
         let note = runner
@@ -347,5 +472,38 @@ mod tests {
             })
             .expect("cancel answers");
         assert!(!note.is_empty());
+    }
+
+    /// The flag is checked before a statement, not only inside the sink: a Stop clicked between two
+    /// statements must leave the later ones unrun. The flag is pre-set so the test cannot race the
+    /// worker — no statement should execute at all.
+    #[test]
+    fn a_cancelled_script_stops_before_its_first_statement() {
+        let path =
+            std::env::temp_dir().join(format!("nook-runner-cancel-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let cfg = ConnectionConfig::parse(&format!("sqlite:{}", path.display())).expect("parses");
+        let (tx, _rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let pid = Arc::new(AtomicUsize::new(0));
+        let report = Report {
+            tx: &tx,
+            id: 1,
+            cancel: &cancel,
+            pid: &pid,
+        };
+        let statements = vec![
+            "CREATE TABLE a (id INTEGER)".to_string(),
+            "CREATE TABLE b (id INTEGER)".to_string(),
+        ];
+        let err = work(&cfg, &statements, 100, 10, &report).expect_err("the run must stop");
+        assert_eq!(err.index, 0);
+        assert!(matches!(err.error, Error::Canceled));
+        // Nothing ran: the database holds no table.
+        let mut driver = nook_drivers::open(&cfg).expect("opens");
+        let rs = driver
+            .run("SELECT name FROM sqlite_master WHERE type = 'table'", 10)
+            .expect("reads the schema");
+        assert_eq!(rs.row_count(), 0, "a cancelled script executed a statement");
     }
 }
