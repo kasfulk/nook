@@ -237,12 +237,7 @@ fn create_table(session: &mut Session, p: &Params) -> Result<serde_json::Value> 
         .str_opt("table")
         .ok_or_else(|| Error::config("pass \"table\""))?;
     let reference = TableRef::parse(&spec);
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     let raw_columns = p
         .get("columns")
         .and_then(|v| v.as_array())
@@ -279,12 +274,7 @@ fn create_table(session: &mut Session, p: &Params) -> Result<serde_json::Value> 
 fn copy_table(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let (index, _, table) = table_from_params(session, p)?;
     let new_name = p.str_arg("new_name")?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     let mut copy = table.clone();
     copy.name = new_name.clone();
     copy.indexes.clear();
@@ -309,12 +299,7 @@ fn copy_table(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
 fn drop_table(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     require_confirm(session, p, "drop a table")?;
     let (index, reference, _) = table_from_params(session, p)?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     let sql = ddl::drop_table(reference.schema.as_deref(), &reference.table, dialect, true);
     execute_ddl(session, index, &[sql])
 }
@@ -322,12 +307,7 @@ fn drop_table(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
 fn truncate_table(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     require_confirm(session, p, "truncate a table")?;
     let (index, reference, _) = table_from_params(session, p)?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     let sql = ddl::truncate_table(reference.schema.as_deref(), &reference.table, dialect);
     execute_ddl(session, index, &[sql])
 }
@@ -335,12 +315,7 @@ fn truncate_table(session: &mut Session, p: &Params) -> Result<serde_json::Value
 fn rename_table(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let (index, reference, _) = table_from_params(session, p)?;
     let new_name = p.str_arg("new_name")?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     let sql = ddl::rename_table(
         reference.schema.as_deref(),
         &reference.table,
@@ -352,12 +327,7 @@ fn rename_table(session: &mut Session, p: &Params) -> Result<serde_json::Value> 
 
 fn add_column(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let (index, reference, _) = table_from_params(session, p)?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     let column = column_from_params(p)?;
     let sql = ddl::add_column(
         reference.schema.as_deref(),
@@ -385,12 +355,7 @@ fn set_primary_key(session: &mut Session, p: &Params) -> Result<serde_json::Valu
             existing.join(", ")
         )));
     }
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     // SQLite cannot ALTER a key in place: mark the columns and let the driver rebuild the table.
     if dialect == Dialect::Sqlite {
         for name in &columns {
@@ -412,12 +377,7 @@ fn set_primary_key(session: &mut Session, p: &Params) -> Result<serde_json::Valu
 
 fn partitions(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let (index, reference, _) = table_from_params(session, p)?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     // The bounds are read from the server's own catalog rather than from a parsed DDL string: a
     // partition bound is an expression (`FOR VALUES FROM ('2026-11-01') TO ('2026-12-01')`), and
     // re-parsing text to recover what the server already models would be a second implementation.
@@ -450,6 +410,10 @@ fn partitions(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
                 name = quote_literal(&reference.table)
             ),
             "not a partitioned table",
+        ),
+        Dialect::SqlServer => (
+            String::new(),
+            "SQL Server partitioning is a partition function and scheme, not a table clause; not shown here",
         ),
         Dialect::Sqlite => (
             String::new(),
@@ -523,12 +487,7 @@ fn create_partition(session: &mut Session, p: &Params) -> Result<serde_json::Val
     }
     let index = session.resolve_conn(p)?;
     let reference = TableRef::parse(&parent);
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     let parent_q = quote_qualified(reference.schema.as_deref(), &reference.table, dialect);
     let sql = match dialect {
         Dialect::Postgres => format!(
@@ -539,6 +498,11 @@ fn create_partition(session: &mut Session, p: &Params) -> Result<serde_json::Val
             "ALTER TABLE {parent_q} ADD PARTITION (PARTITION {part} VALUES LESS THAN ('{to}'));",
             part = quote_ident(&name, dialect),
         ),
+        Dialect::SqlServer => {
+            return Err(Error::unsupported(
+                "SQL Server partitions are partition functions and schemes, not a table clause",
+            ))
+        }
         Dialect::Sqlite => {
             return Err(Error::unsupported(
                 "SQLite has no partitions; a partition is a table of its own",
@@ -561,12 +525,7 @@ fn drop_partition(session: &mut Session, p: &Params) -> Result<serde_json::Value
     let name = p.str_arg("name")?;
     let index = session.resolve_conn(p)?;
     let reference = TableRef::parse(&parent);
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     let sql = match dialect {
         Dialect::Postgres => format!(
             "DROP TABLE {};",
@@ -577,6 +536,11 @@ fn drop_partition(session: &mut Session, p: &Params) -> Result<serde_json::Value
             quote_qualified(reference.schema.as_deref(), &reference.table, dialect),
             quote_ident(&name, dialect)
         ),
+        Dialect::SqlServer => {
+            return Err(Error::unsupported(
+                "SQL Server partitions are partition functions and schemes, not a table clause",
+            ))
+        }
         Dialect::Sqlite => {
             return Err(Error::unsupported(
                 "SQLite has no partitions; drop the table instead",
@@ -599,12 +563,7 @@ fn quote_literal(s: &str) -> String {
 
 fn table_rebuild(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let (index, reference, mut table) = table_from_params(session, p)?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     if dialect != Dialect::Sqlite {
         return Err(Error::unsupported(format!(
             "{} alters in place; a table rebuild is SQLite's workaround for DDL it cannot ALTER",
@@ -873,7 +832,11 @@ fn count_rows(
     schema: Option<&str>,
     table: &str,
 ) -> Result<i64> {
-    let qualified = quote_qualified(schema, table, session.driver_for(index)?.dialect());
+    let qualified = quote_qualified(
+        schema,
+        table,
+        crate::cmd::require_session_dialect(session, index, "row counts")?,
+    );
     let rs = run_sql(
         session,
         index,
@@ -1021,12 +984,7 @@ fn drop_column(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let column = p
         .str_opt("column")
         .ok_or_else(|| Error::config("pass \"column\""))?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     let sql = ddl::drop_column(
         reference.schema.as_deref(),
         &reference.table,
@@ -1040,12 +998,7 @@ fn rename_column(session: &mut Session, p: &Params) -> Result<serde_json::Value>
     let (index, reference, _) = table_from_params(session, p)?;
     let column = p.str_arg("column")?;
     let new_name = p.str_arg("new_name")?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     let sql = ddl::rename_column(
         reference.schema.as_deref(),
         &reference.table,
@@ -1060,12 +1013,7 @@ fn change_type(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let (index, reference, mut table) = table_from_params(session, p)?;
     let column = p.str_arg("column")?;
     let new_type = p.str_arg("type")?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     // SQLite has no in-place type change, but it does have a rebuild. Refusing here is what made
     // the designer unable to edit a field's type at all.
     if dialect == Dialect::Sqlite {
@@ -1093,12 +1041,7 @@ fn set_nullable(session: &mut Session, p: &Params) -> Result<serde_json::Value> 
         .column(&column_name)
         .cloned()
         .ok_or_else(|| Error::not_found(format!("no column '{column_name}'")))?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     if dialect == Dialect::Sqlite {
         if let Some(target) = table.column_mut(&column_name) {
             target.nullable = nullable;
@@ -1120,12 +1063,7 @@ fn set_default(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let (index, reference, mut table) = table_from_params(session, p)?;
     let column = p.str_arg("column")?;
     let default = p.str_opt("default");
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     if dialect == Dialect::Sqlite {
         table
             .column_mut(&column)
@@ -1161,12 +1099,7 @@ fn create_index(session: &mut Session, p: &Params) -> Result<serde_json::Value> 
         unique: p.bool_opt("unique", false),
         ..nook_model::Index::default()
     };
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     let sql = ddl::create_index(
         reference.schema.as_deref(),
         &reference.table,
@@ -1183,12 +1116,7 @@ fn drop_index(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
         .str_opt("index")
         .or_else(|| p.str_opt("name"))
         .ok_or_else(|| Error::config("pass \"index\""))?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     let sql = ddl::drop_index(
         reference.schema.as_deref(),
         &reference.table,
@@ -1218,12 +1146,7 @@ fn add_foreign_key(session: &mut Session, p: &Params) -> Result<serde_json::Valu
         on_delete: p.str_opt("on_delete").unwrap_or_default(),
         on_update: p.str_opt("on_update").unwrap_or_default(),
     };
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     if dialect == Dialect::Sqlite {
         return Err(Error::unsupported(
             "SQLite cannot add a foreign key to an existing table; recreate the table instead",
@@ -1237,12 +1160,7 @@ fn create_view(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let index = session.resolve_conn(p)?;
     let name = p.str_arg("name")?;
     let body = p.str_arg("sql")?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     let replace = if p.bool_opt("replace", true) {
         "CREATE OR REPLACE "
     } else {
@@ -1259,12 +1177,7 @@ fn create_view(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
 fn drop_view(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     require_confirm(session, p, "drop a view")?;
     let (index, reference, _) = table_from_params(session, p)?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "the table designer")?;
     let sql = match dialect {
         Dialect::MySql => format!(
             "DROP VIEW IF EXISTS {};",
@@ -1317,7 +1230,7 @@ fn empty_database(session: &mut Session, p: &Params) -> Result<serde_json::Value
         let dialect = conn
             .driver
             .as_ref()
-            .map(|d| d.dialect())
+            .and_then(|d| d.dialect())
             .ok_or_else(|| Error::config("the connection is not open"))?;
         let catalog = conn
             .catalog
@@ -1347,12 +1260,7 @@ fn empty_database(session: &mut Session, p: &Params) -> Result<serde_json::Value
 
 /// Shared plumbing for the three editors: the connection's dialect or nothing.
 fn editor_dialect(session: &Session, index: usize) -> Result<Dialect> {
-    session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))
+    crate::cmd::require_session_dialect(session, index, "the table designer")
 }
 
 /// Run one statement verbatim, then refresh the catalog. Unlike `execute_ddl` this
@@ -1549,10 +1457,10 @@ fn sequence_list(session: &Session, index: usize) -> Result<serde_json::Value> {
 fn sequence_create(session: &mut Session, index: usize, p: &Params) -> Result<serde_json::Value> {
     let dialect = editor_dialect(session, index)?;
     match dialect {
-        Dialect::Postgres => {}
+        Dialect::Postgres | Dialect::SqlServer => {}
         _ => {
             return Err(Error::config(
-                "sequences are a PostgreSQL feature; SQLite uses AUTOINCREMENT and MySQL uses AUTO_INCREMENT columns",
+                "sequences need PostgreSQL or SQL Server; SQLite uses AUTOINCREMENT and MySQL uses AUTO_INCREMENT columns",
             ))
         }
     }
@@ -1576,8 +1484,8 @@ fn sequence_drop(session: &mut Session, index: usize, p: &Params) -> Result<serd
     require_confirm(session, p, "drop a sequence")?;
     let dialect = editor_dialect(session, index)?;
     match dialect {
-        Dialect::Postgres => {}
-        _ => return Err(Error::config("sequences are a PostgreSQL feature")),
+        Dialect::Postgres | Dialect::SqlServer => {}
+        _ => return Err(Error::config("sequences need PostgreSQL or SQL Server")),
     }
     let name = p.str_arg("name")?;
     let schema = p.str_opt("schema");
@@ -1591,7 +1499,8 @@ pub fn dialect_of(session: &Session, index: usize) -> Option<String> {
         .conns
         .get(index)
         .and_then(|c| c.driver.as_ref())
-        .map(|d| dialect_name(d.dialect()).to_string())
+        .and_then(|d| d.dialect())
+        .map(|d| dialect_name(d).to_string())
 }
 
 #[cfg(test)]

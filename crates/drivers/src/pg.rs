@@ -469,8 +469,8 @@ impl Driver for Postgres {
         DriverKind::Postgres
     }
 
-    fn dialect(&self) -> Dialect {
-        Dialect::Postgres
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::Postgres)
     }
 
     fn current_database(&self) -> Option<String> {

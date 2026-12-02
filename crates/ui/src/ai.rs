@@ -81,11 +81,28 @@ fn collect_ai_context(session: &Session, form: &AiForm) -> Result<AiContext, Str
     let conn_index = session
         .active_conn
         .filter(|&i| session.conns.get(i).is_some_and(|c| c.driver.is_some()));
-    let dialect = conn_index
+    let dialect = match conn_index
         .and_then(|i| session.conns.get(i))
         .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .unwrap_or(nook_core::Dialect::Sqlite);
+        .and_then(|d| d.dialect())
+    {
+        Some(d) => d,
+        None => {
+            // A closed connection drafts against SQLite wording (nothing to refuse yet);
+            // an open non-SQL engine has no SQL dialect to draft for.
+            if conn_index.is_some_and(|i| session.conns.get(i).is_some_and(|c| c.driver.is_some()))
+            {
+                let label = conn_index
+                    .and_then(|i| session.conns.get(i))
+                    .map(|c| c.cfg.kind.label())
+                    .unwrap_or("This engine");
+                return Err(format!(
+                    "{label} does not speak SQL; the AI prompt needs SQL"
+                ));
+            }
+            nook_core::Dialect::Sqlite
+        }
+    };
 
     // Mention resolution: the UI thread has the session, the worker does not.
     let mut names: Vec<String> = Vec::new();

@@ -199,6 +199,12 @@ mod tests {
         let md = report.markdown();
         assert!(md.contains("| Area | Covered | Total | Coverage |"));
         assert!(md.contains("## Not implemented yet"));
-        assert!(md.contains("MongoDB connection"));
+        // `markdown()` lists only the gaps, so a covered feature is absent from both —
+        // the display name is not here, and the id is not in the gaps section either.
+        let gaps = md.split("## Not implemented yet").nth(1).unwrap_or("");
+        assert!(
+            !gaps.contains("conn.mongodb"),
+            "conn.mongodb is covered and must not appear as a gap"
+        );
     }
 }

@@ -34,6 +34,11 @@ serde_json = "1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 postgres = "0.19"
 mysql = "28"
+tokio = { version = "1", features = ["rt", "time"] }
+tiberius = { version = "0.13", features = ["chrono", "rust_decimal"] }
+mongodb = "3.10"
+futures-util = "0.3"
+tokio-util = { version = "0.7", features = ["compat"] }
 # default-features = false is deliberate (no wgpu, glow instead), but that also drops winit's
 # x11/wayland backends, which winit turns into a compile_error on Linux. Name them explicitly.
 eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }

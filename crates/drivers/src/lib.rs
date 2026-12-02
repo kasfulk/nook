@@ -8,10 +8,14 @@
 )]
 //! L2: the database drivers. One trait, three servers, plus the data-movement jobs built on it.
 
+pub(crate) mod asyncrt;
 pub mod backup;
+pub mod mongo;
 pub mod mysql;
 pub mod pg;
+pub mod redis;
 pub mod sqlite;
+pub mod sqlserver;
 pub mod transfer;
 pub mod xlsx;
 
@@ -25,7 +29,9 @@ pub const MAX_ROWS: usize = 50_000;
 /// so a new driver only writes what it can actually do.
 pub trait Driver: Send {
     fn kind(&self) -> DriverKind;
-    fn dialect(&self) -> Dialect;
+    /// `Some` for SQL drivers; `None` for non-SQL (Redis/MongoDB), so every SQL-generating
+    /// default refuses instead of building statements against a non-SQL engine.
+    fn dialect(&self) -> Option<Dialect>;
     /// Which database this session is pointed at right now.
     fn current_database(&self) -> Option<String>;
     fn server_info(&mut self) -> Result<ServerInfo>;
@@ -47,20 +53,7 @@ pub trait Driver: Send {
 
     /// Run several statements, returning the last tabular result and every notice.
     fn run_script(&mut self, sql: &str, limit: usize) -> Result<ResultSet> {
-        let mut last = ResultSet::default();
-        for stmt in crate::split_script(sql) {
-            let rs = self.run(&stmt, limit)?;
-            if rs.is_tabular() || last.columns.is_empty() {
-                last.notices.extend(rs.notices.clone());
-                let notices = std::mem::take(&mut last.notices);
-                last = rs;
-                last.notices.extend(notices);
-            } else {
-                last.affected += rs.affected;
-                last.notices.extend(rs.notices);
-            }
-        }
-        Ok(last)
+        run_script_per_statement(self, sql, limit)
     }
 
     fn catalog(&mut self) -> Result<Catalog>;
@@ -137,10 +130,13 @@ pub trait Driver: Send {
         order_by: Option<&str>,
         filter: Option<&str>,
     ) -> Result<ResultSet> {
-        let mut sql = format!(
-            "SELECT * FROM {}",
-            quote_qualified(schema, table, self.dialect())
-        );
+        let dialect = self.dialect().ok_or_else(|| {
+            Error::unsupported(format!(
+                "{} does not speak SQL — page rows from its console instead",
+                self.kind().label()
+            ))
+        })?;
+        let mut sql = format!("SELECT * FROM {}", quote_qualified(schema, table, dialect));
         if let Some(f) = filter {
             if !f.trim().is_empty() {
                 sql.push_str(&format!(" WHERE {}", f.trim()));
@@ -157,9 +153,15 @@ pub trait Driver: Send {
 
     /// Approximate row count for the status bar; drivers override with something cheap.
     fn count_rows(&mut self, schema: Option<&str>, table: &str) -> Result<u64> {
+        let dialect = self.dialect().ok_or_else(|| {
+            Error::unsupported(format!(
+                "{} does not speak SQL — count from its console instead",
+                self.kind().label()
+            ))
+        })?;
         let sql = format!(
             "SELECT COUNT(*) FROM {}",
-            quote_qualified(schema, table, self.dialect())
+            quote_qualified(schema, table, dialect)
         );
         let rs = self.run(&sql, 1)?;
         Ok(rs
@@ -173,7 +175,13 @@ pub trait Driver: Send {
 
     /// The `CREATE` statement behind a table, straight from the server.
     fn table_ddl(&mut self, schema: Option<&str>, table: &str) -> Result<String> {
-        let qualified = quote_qualified(schema, table, self.dialect());
+        let dialect = self.dialect().ok_or_else(|| {
+            Error::unsupported(format!(
+                "{} does not speak SQL — it has no DDL to show",
+                self.kind().label()
+            ))
+        })?;
+        let qualified = quote_qualified(schema, table, dialect);
         Err(Error::unsupported(format!(
             "{} cannot show DDL for {qualified}",
             self.kind().label()
@@ -257,6 +265,12 @@ pub trait Driver: Send {
     }
 
     fn explain(&mut self, sql: &str) -> Result<ResultSet> {
+        if self.dialect().is_none() {
+            return Err(Error::unsupported(format!(
+                "{} does not speak SQL — there is no EXPLAIN",
+                self.kind().label()
+            )));
+        }
         self.run(&format!("EXPLAIN {sql}"), 1000)
     }
 
@@ -280,12 +294,30 @@ pub trait Driver: Send {
     // ---- transactions ----
 
     fn begin(&mut self) -> Result<()> {
+        if self.dialect().is_none() {
+            return Err(Error::unsupported(format!(
+                "{} has no transactions",
+                self.kind().label()
+            )));
+        }
         self.run("BEGIN", 0).map(|_| ())
     }
     fn commit(&mut self) -> Result<()> {
+        if self.dialect().is_none() {
+            return Err(Error::unsupported(format!(
+                "{} has no transactions",
+                self.kind().label()
+            )));
+        }
         self.run("COMMIT", 0).map(|_| ())
     }
     fn rollback(&mut self) -> Result<()> {
+        if self.dialect().is_none() {
+            return Err(Error::unsupported(format!(
+                "{} has no transactions",
+                self.kind().label()
+            )));
+        }
         self.run("ROLLBACK", 0).map(|_| ())
     }
     fn in_transaction(&self) -> bool {
@@ -302,11 +334,30 @@ pub fn open(cfg: &ConnectionConfig) -> Result<Box<dyn Driver>> {
         DriverKind::Sqlite => Ok(Box::new(sqlite::Sqlite::open(cfg)?)),
         DriverKind::Postgres => Ok(Box::new(pg::Postgres::open(cfg)?)),
         DriverKind::MySql | DriverKind::MariaDb => Ok(Box::new(mysql::MySql::open(cfg)?)),
+        DriverKind::SqlServer => Ok(Box::new(sqlserver::Sqlserver::open(cfg)?)),
+        DriverKind::Redis => Ok(Box::new(redis::Redis::open(cfg)?)),
+        DriverKind::Mongo => Ok(Box::new(mongo::Mongo::open(cfg)?)),
         other => Err(Error::unsupported(format!(
             "{} connections are listed in the catalog but not implemented yet",
             other.label()
         ))),
     }
+}
+
+/// A bare `GO` alone on its line is the client's batch separator (SSMS, sqlcmd): the server never
+/// sees it, so it ends the statement instead of becoming part of it.
+///
+/// `current` is the statement text so far and `word` the word just finished; the caller guarantees
+/// both are outside strings and comments.
+fn is_batch_go(current: &str, word: &str) -> bool {
+    let tail = current.get(current.len().saturating_sub(2)..).unwrap_or("");
+    if !word.eq_ignore_ascii_case("go") || !tail.eq_ignore_ascii_case("go") {
+        return false;
+    }
+    current[..current.len() - 2]
+        .rsplit('\n')
+        .next()
+        .is_some_and(|line| line.trim().is_empty())
 }
 
 /// Split a script into single statements, respecting quotes, dollar quoting and comments.
@@ -458,6 +509,20 @@ pub fn split_script(sql: &str) -> Vec<String> {
                 current.push(c);
             }
             c if c.is_whitespace() => {
+                // A `GO` alone on its line ends the batch (SSMS/sqlcmd syntax; T-SQL has no GO
+                // keyword). Checked before the BEGIN/CASE depth bookkeeping: it is a boundary.
+                if is_batch_go(&current, &word) && begin_depth == 0 {
+                    current.truncate(current.len() - 2);
+                    let trimmed = current.trim();
+                    if !trimmed.is_empty() && !is_comment_only(trimmed) {
+                        out.push(format!("{trimmed};"));
+                    }
+                    current.clear();
+                    word.clear();
+                    at_statement_start = true;
+                    i += 1;
+                    continue;
+                }
                 // A `BEGIN` that starts its statement is the transaction keyword; a `BEGIN`
                 // anywhere else opens (or nests) a trigger body. `CASE` opens a balanced block
                 // that its `END` closes, so it must count as a depth opener too — otherwise the
@@ -482,6 +547,18 @@ pub fn split_script(sql: &str) -> Vec<String> {
                 current.push(c);
             }
             _ => {
+                // `GO` followed directly by punctuation (a rare `GO)`, `GO,`) still ends the batch
+                // here, before the word is dropped with the punctuation.
+                if is_batch_go(&current, &word) && begin_depth == 0 {
+                    current.truncate(current.len() - 2);
+                    let trimmed = current.trim();
+                    if !trimmed.is_empty() && !is_comment_only(trimmed) {
+                        out.push(format!("{trimmed};"));
+                    }
+                    current.clear();
+                    word.clear();
+                    at_statement_start = true;
+                }
                 // `END)` / `END,` / `END…` — the word is followed by punctuation, and this arm
                 // must still pop the depth before the word is dropped.
                 if word.eq_ignore_ascii_case("end") && begin_depth > 0 {
@@ -492,6 +569,9 @@ pub fn split_script(sql: &str) -> Vec<String> {
             }
         }
         i += 1;
+    }
+    if is_batch_go(&current, &word) && begin_depth == 0 {
+        current.truncate(current.len() - 2);
     }
     let trimmed = current.trim();
     if !trimmed.is_empty() && !is_comment_only(trimmed) {
@@ -524,12 +604,38 @@ fn is_comment_only(sql: &str) -> bool {
     }
 }
 
+/// The default `run_script` body as a free function, for drivers that override
+/// `run_script` (e.g. the TDS batch path) but must not bypass the per-statement
+/// read-only guard the default loop applies via `run`.
+pub(crate) fn run_script_per_statement<D: Driver + ?Sized>(
+    d: &mut D,
+    sql: &str,
+    limit: usize,
+) -> Result<ResultSet> {
+    let mut last = ResultSet::default();
+    for stmt in crate::split_script(sql) {
+        let rs = d.run(&stmt, limit)?;
+        if rs.is_tabular() || last.columns.is_empty() {
+            last.notices.extend(rs.notices.clone());
+            let notices = std::mem::take(&mut last.notices);
+            last = rs;
+            last.notices.extend(notices);
+        } else {
+            last.affected += rs.affected;
+            last.notices.extend(rs.notices);
+        }
+    }
+    Ok(last)
+}
+
 /// Refuse a write on a profile marked read-only, before it reaches the server.
+/// Head check, not a parser: leading comments are stripped so they cannot hide the write
+/// verb, but a CTE write (`WITH … DELETE`) is out of reach either way.
 pub(crate) fn guard_read_only(read_only: bool, sql: &str) -> Result<()> {
     if !read_only {
         return Ok(());
     }
-    let head = sql.trim_start().lines().next().unwrap_or("").trim();
+    let head = statement_head(sql);
     let lower = head.to_ascii_lowercase();
     let writes = lower.starts_with("insert")
         || lower.starts_with("update")
@@ -552,6 +658,53 @@ pub(crate) fn guard_read_only(read_only: bool, sql: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// The statement text after leading whitespace and `--`/`/* */` comments, first line.
+/// `split_script` keeps comments attached to the statement that follows, so the guard must
+/// look past them or `-- note\nDROP TABLE t` reads as a comment and passes.
+fn statement_head(sql: &str) -> &str {
+    let mut rest = sql.trim_start();
+    loop {
+        // `--` everywhere, `#` in MySQL/MariaDB. No valid statement starts with either, so a
+        // leading one can only be a comment.
+        if let Some(after) = rest.strip_prefix("--").or_else(|| rest.strip_prefix("#")) {
+            match after.split_once('\n') {
+                Some((_, tail)) => rest = tail.trim_start(),
+                None => return "",
+            }
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("/*") {
+            // Block comments nest in PostgreSQL and T-SQL: the first `*/` does not end the
+            // comment there, so stopping at it would judge text the server never runs.
+            let bytes = after.as_bytes();
+            let mut depth = 1usize;
+            let mut i = 0usize;
+            while i + 1 < bytes.len() {
+                match &bytes[i..i + 2] {
+                    b"/*" => {
+                        depth += 1;
+                        i += 2;
+                    }
+                    b"*/" => {
+                        depth -= 1;
+                        i += 2;
+                        if depth == 0 {
+                            rest = after[i..].trim_start();
+                            break;
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            if depth != 0 {
+                return "";
+            }
+            continue;
+        }
+        return rest.lines().next().unwrap_or("").trim();
+    }
 }
 
 /// Host/port/database summary used in messages and the title bar.
@@ -663,5 +816,46 @@ mod tests {
     fn unterminated_quote_does_not_hang_or_panic() {
         let parts = split_script("SELECT 'unterminated");
         assert_eq!(parts.len(), 1);
+    }
+
+    /// `GO` on its own line is the client batch separator, not SQL: it splits there and never
+    /// reaches the server, while a `GO` inside a string or mid-line stays text.
+    #[test]
+    fn go_on_its_own_line_splits_batches() {
+        let parts = split_script("SELECT 1\nGO\nSELECT 2\ngo\n");
+        assert_eq!(parts, vec!["SELECT 1;", "SELECT 2;"]);
+
+        let parts = split_script("  go  \nSELECT 'GO' AS x");
+        assert_eq!(parts, vec!["SELECT 'GO' AS x"]);
+
+        let parts = split_script("SELECT 1 GO SELECT 2");
+        assert_eq!(parts.len(), 1, "{parts:?}");
+
+        let parts = split_script("SELECT 'a\nGO\nb' AS x");
+        assert_eq!(parts.len(), 1, "{parts:?}");
+    }
+
+    #[test]
+    fn read_only_guard_strips_leading_comments() {
+        let err = guard_read_only(true, "-- note\nDROP TABLE t").expect_err("drop is refused");
+        assert!(err.message().contains("read-only"), "{}", err.message());
+        let err = guard_read_only(true, "/* note */ INSERT INTO t VALUES (1)")
+            .expect_err("insert is refused");
+        assert!(err.message().contains("read-only"), "{}", err.message());
+        guard_read_only(true, "-- note\nSELECT 1").expect("select is allowed");
+        let err = guard_read_only(true, "# note\nDROP TABLE t").expect_err("# comment is stripped");
+        assert!(err.message().contains("read-only"), "{}", err.message());
+        // Block comments nest in PostgreSQL and T-SQL: the inner `*/` does not end the comment,
+        // so the write behind the real terminator must still be seen.
+        let err = guard_read_only(true, "/* a /* b */ SELECT 1\n */ DROP TABLE t")
+            .expect_err("a nested comment cannot hide a drop");
+        assert!(err.message().contains("read-only"), "{}", err.message());
+        guard_read_only(true, "/* a /* b */ */ SELECT 1")
+            .expect("a closed nested comment is allowed");
+        // The per-statement path the read-only script route takes: split, then guard each.
+        let refused = split_script("SELECT 1; DROP TABLE t")
+            .iter()
+            .any(|stmt| guard_read_only(true, stmt).is_err());
+        assert!(refused, "the split batch is refused");
     }
 }

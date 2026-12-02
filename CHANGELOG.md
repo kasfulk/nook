@@ -7,6 +7,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- SQL Server driver (tiberius over TDS) with a `Dialect::SqlServer` layer: T-SQL
+  DDL, `GO` batch splitting, prepared parameters, `SHOWPLAN_ALL` explain plans,
+  `.sql` backup/restore, and `IDENTITY_INSERT` wrappers on dump and transfer.
+- Redis and MongoDB drivers as non-SQL engines behind an `Option<Dialect>`
+  driver seam: connect, catalog browsing, read-only grid, and a command console
+  (RESP command lines on Redis, JSON run-command documents on MongoDB), with
+  read-verb allowlists on read-only profiles. Every SQL-shaped surface refuses
+  with a named `Error::Unsupported` instead of building wrong statements.
+- `conn.sqlserver`, `conn.redis` and `conn.mongodb` commands; parity is now
+  193/225 (85.8%) across 239 commands.
+- Live batteries: env-gated `sqlserver_live`, `redis_live` and `mongo_live`
+  suites plus `scripts/live-redis.sh` and `scripts/live-mongo.sh`; a new
+  `live-engines` CI job runs them against containerised servers.
 - Release builds now publish `checksums.txt` plus a rendered Homebrew formula (`nook.rb`) and
   Scoop manifest (`nook.json`) as release assets; see `packaging/README.md` for tap/bucket setup.
 

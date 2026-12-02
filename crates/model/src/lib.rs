@@ -184,6 +184,12 @@ impl Table {
     pub fn column_names(&self) -> Vec<String> {
         self.columns.iter().map(|c| c.name.clone()).collect()
     }
+
+    /// True when any column is an identity/auto-increment column: SQL Server needs
+    /// `SET IDENTITY_INSERT` around explicit inserts.
+    pub fn has_identity(&self) -> bool {
+        self.columns.iter().any(|c| c.auto_increment)
+    }
 }
 
 /// A trigger as the catalog reports it: the event wiring plus the body, for display and DDL.

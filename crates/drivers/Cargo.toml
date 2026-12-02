@@ -14,5 +14,12 @@ postgres = { workspace = true }
 postgres-native-tls = "0.5"
 native-tls = "0.2"
 mysql = { workspace = true, features = ["native-tls"] }
+tokio = { workspace = true }
+tiberius = { workspace = true }
+futures-util = { workspace = true }
+tokio-util = { workspace = true }
 calamine = "0.38.0"
 zip = { version = "9.0.4", default-features = false, features = ["deflate"] }
+redis = { version = "1.8", features = ["tls-native-tls"] }
+mongodb = { workspace = true }
+bson = "2"

@@ -235,8 +235,8 @@ impl Driver for MySql {
         }
     }
 
-    fn dialect(&self) -> Dialect {
-        Dialect::MySql
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::MySql)
     }
 
     fn current_database(&self) -> Option<String> {

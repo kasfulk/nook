@@ -395,13 +395,26 @@ fn run(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let sql = sql_from_params_or_editor(session, p)?;
     // A script with placeholders is one prepared statement, not a script: sending `:email` to the
     // server would be a syntax error, and interpolating it here is the ceiling this phase removes.
-    let found = sqltext::parameters(&sql);
-    if !found.is_empty() {
-        let mut out = run_prepared(session, p, &sql, &found)?;
-        out["style"] = json!(found.style_name());
-        return Ok(out);
+    // Non-SQL consoles never pre-scan: RESP keys and JSON docs are full of colons that are not binds,
+    // and the text goes to the driver's `run_script` whole (the runAsync gate, mirrored here).
+    let non_sql = session
+        .resolve_conn(p)
+        .ok()
+        .and_then(|index| session.conns.get(index).and_then(|c| c.driver.as_ref()))
+        .is_some_and(|d| d.dialect().is_none());
+    if !non_sql {
+        let found = sqltext::parameters(&sql);
+        if !found.is_empty() {
+            let mut out = run_prepared(session, p, &sql, &found)?;
+            out["style"] = json!(found.style_name());
+            return Ok(out);
+        }
     }
-    let statements = split(&sql);
+    let statements = if non_sql {
+        vec![sql.clone()]
+    } else {
+        split(&sql)
+    };
     run_statements(session, p, &sql, statements)
 }
 
@@ -502,6 +515,19 @@ fn statements(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
 }
 
 fn format_sql(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
+    // Formatting SQL would mangle console text on a non-SQL connection.
+    if let Some(conn) = session.active_conn {
+        let dialect = session
+            .conns
+            .get(conn)
+            .and_then(|c| c.driver.as_ref())
+            .map(|d| d.dialect());
+        if dialect.is_some_and(|d| d.is_none()) {
+            return Err(Error::unsupported(
+                "SQL formatting needs a SQL connection; this engine does not speak SQL".to_string(),
+            ));
+        }
+    }
     let sql = sql_from_params_or_editor(session, p)?;
     let case = session.settings.keyword_case;
     let formatted = sqltext::format(&sql, case, 2);
@@ -520,12 +546,20 @@ fn complete(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
         .or_else(|| session.active_tab().ok().map(|t| t.sql.text.clone()))
         .unwrap_or_default();
     let limit = p.int_opt("limit", 50).clamp(1, 500) as usize;
-    let dialect = session
+    let dialect = match session
         .active_conn
         .and_then(|i| session.conns.get(i))
         .and_then(|c| c.driver.as_ref())
         .map(|d| d.dialect())
-        .unwrap_or(nook_core::Dialect::Sqlite);
+        .unwrap_or(Some(nook_core::Dialect::Sqlite))
+    {
+        Some(d) => d,
+        None => {
+            return Err(Error::unsupported(
+                "SQL completion needs a SQL connection; this engine does not speak SQL".to_string(),
+            ))
+        }
+    };
     let catalog = session
         .active_conn
         .and_then(|i| session.conns.get(i))
@@ -688,9 +722,10 @@ fn run_prepared(
     found: &sqltext::Params,
 ) -> Result<serde_json::Value> {
     let conn = session.resolve_conn(p)?;
-    let dialect = session.driver_for(conn)?.dialect();
+    let dialect = crate::cmd::require_session_dialect(session, conn, "prepared statements")?;
     let style = match dialect {
         nook_core::Dialect::Postgres => sqltext::BindStyle::Dollar,
+        nook_core::Dialect::SqlServer => sqltext::BindStyle::AtP,
         _ => sqltext::BindStyle::Question,
     };
     let (prepared, slots) = sqltext::bind_placeholders(sql, style);
@@ -1248,7 +1283,19 @@ fn run_async(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     }
     let index = session.resolve_conn(p)?;
     let cfg = crate::cmd::dial_config(&session.conns[index].cfg)?;
-    let statements = split(&sql);
+    // Non-SQL connections take their console text whole: the async worker must not pre-split
+    // it — the driver's own `run_script` does its line splitting (RESP lines, JSON docs).
+    let statements = if session
+        .conns
+        .get(index)
+        .and_then(|c| c.driver.as_ref())
+        .and_then(|d| d.dialect())
+        .is_none()
+    {
+        vec![sql.clone()]
+    } else {
+        split(&sql)
+    };
     if statements.is_empty() {
         return Err(Error::config("there is no statement to run"));
     }

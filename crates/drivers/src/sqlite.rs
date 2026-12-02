@@ -147,8 +147,8 @@ impl Driver for Sqlite {
         DriverKind::Sqlite
     }
 
-    fn dialect(&self) -> Dialect {
-        Dialect::Sqlite
+    fn dialect(&self) -> Option<Dialect> {
+        Some(Dialect::Sqlite)
     }
 
     fn current_database(&self) -> Option<String> {

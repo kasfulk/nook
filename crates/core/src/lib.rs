@@ -112,6 +112,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub fn quote_ident(name: &str, dialect: Dialect) -> String {
     let (open, close) = match dialect {
         Dialect::MySql => ('`', '`'),
+        // T-SQL brackets; a `]` inside the name is doubled, same rule as the other two.
+        Dialect::SqlServer => ('[', ']'),
         _ => ('"', '"'),
     };
     let mut out = String::with_capacity(name.len() + 2);
@@ -161,7 +163,8 @@ pub fn sql_literal(v: &Value, dialect: Dialect) -> String {
                     "FALSE".into()
                 }
             }
-            Dialect::MySql => {
+            // T-SQL has no boolean literal; a bit column takes 1/0 like MySQL.
+            Dialect::MySql | Dialect::SqlServer => {
                 if *b {
                     "1".into()
                 } else {
@@ -170,12 +173,20 @@ pub fn sql_literal(v: &Value, dialect: Dialect) -> String {
             }
         },
         Value::Text(s) | Value::Json(s) | Value::Date(s) | Value::Time(s) | Value::Timestamp(s) => {
-            format!("'{}'", s.replace('\'', "''"))
+            // T-SQL: a plain '...' literal is varchar in the server codepage, so non-ASCII
+            // data corrupts; N'...' is unicode and converts to varchar server-side.
+            let prefix = if dialect == Dialect::SqlServer {
+                "N"
+            } else {
+                ""
+            };
+            format!("{prefix}'{}'", s.replace('\'', "''"))
         }
         Value::Bytes(b) => {
             let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
             match dialect {
                 Dialect::Postgres => format!("'\\x{hex}'"),
+                Dialect::SqlServer => format!("0x{hex}"),
                 _ => format!("X'{hex}'"),
             }
         }
@@ -214,6 +225,8 @@ mod tests {
         assert_eq!(quote_ident("user", Dialect::Postgres), "\"user\"");
         assert_eq!(quote_ident("we\"ird", Dialect::Postgres), "\"we\"\"ird\"");
         assert_eq!(quote_ident("we`ird", Dialect::MySql), "`we``ird`");
+        assert_eq!(quote_ident("user", Dialect::SqlServer), "[user]");
+        assert_eq!(quote_ident("we]ird", Dialect::SqlServer), "[we]]ird]");
         assert_eq!(
             quote_qualified(Some("public"), "t", Dialect::Postgres),
             "\"public\".\"t\""
@@ -234,6 +247,15 @@ mod tests {
         assert_eq!(
             sql_literal(&Value::Bytes(vec![0x00, 0xff]), Dialect::Postgres),
             "'\\x00ff'"
+        );
+        assert_eq!(
+            sql_literal(&Value::Bytes(vec![0x00, 0xff]), Dialect::SqlServer),
+            "0x00ff"
+        );
+        assert_eq!(sql_literal(&Value::Bool(true), Dialect::SqlServer), "1");
+        assert_eq!(
+            sql_literal(&Value::Text("héllo".into()), Dialect::SqlServer),
+            "N'héllo'"
         );
     }
 

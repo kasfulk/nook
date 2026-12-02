@@ -45,3 +45,75 @@ jobs:
       # registry, not of the host, so a difference is a real difference.
       - name: parity is up to date
         run: cargo xtask parity-check
+
+  # Live batteries for the three engines that need a server. The offline `test`
+  # job never depends on this one; a failure here does not block it.
+  live-engines:
+    runs-on: ubuntu-latest
+    services:
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          SA_PASSWORD: "NookTest123!"
+        ports:
+          - 1433:1433
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+      mongo:
+        image: mongo:7
+        ports:
+          - 27017:27017
+    env:
+      NOOK_SQLSERVER_URI: "sqlserver://sa:NookTest123!@localhost:1433/master"
+      NOOK_REDIS_URI: "redis://localhost:6379/0"
+      NOOK_MONGODB_URI: "mongodb://localhost:27017/test"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.95
+      - uses: Swatinem/rust-cache@v2
+
+      # Wait for the services to accept TCP first, then probe the real servers:
+      # SQL Server accepts TCP before it accepts logins, so the TCP loop alone flakes.
+      - name: wait for services
+        run: |
+          for i in $(seq 1 60); do
+            nc -z localhost 1433 && nc -z localhost 6379 && nc -z localhost 27017 && exit 0
+            sleep 3
+          done
+          echo "a service did not come up" >&2
+          exit 1
+
+      - name: wait for real servers
+        run: |
+          sqlcmd=$(docker exec "${{ job.services.sqlserver.id }}" sh -c 'command -v sqlcmd || echo /opt/mssql-tools18/bin/sqlcmd')
+          mssql_ok() { docker exec "${{ job.services.sqlserver.id }}" "$sqlcmd" -C -S localhost -U sa -P 'NookTest123!' -Q 'SELECT 1' >/dev/null 2>&1; }
+          redis_ok() { docker exec "${{ job.services.redis.id }}" redis-cli ping 2>/dev/null | grep -q PONG; }
+          mongo_ok() { docker exec "${{ job.services.mongo.id }}" mongosh --quiet --eval 'db.runCommand({ping:1}).ok' 2>/dev/null | grep -q 1; }
+          for i in $(seq 1 40); do
+            ok=1
+            mssql_ok || ok=0
+            redis_ok || ok=0
+            mongo_ok || ok=0
+            if [ "$ok" = 1 ]; then exit 0; fi
+            sleep 3
+          done
+          echo "a real server did not answer" >&2
+          mssql_ok || echo "sqlserver not ready" >&2
+          redis_ok || echo "redis not ready" >&2
+          mongo_ok || echo "mongo not ready" >&2
+          exit 1
+
+      - name: sqlserver live tests
+        run: cargo test -p nook-engine --test sqlserver_live
+
+      - name: redis live tests
+        run: cargo test -p nook-engine --test redis_live
+
+      - name: mongo live tests
+        run: cargo test -p nook-engine --test mongo_live
+
+      - name: sqlserver battery
+        run: scripts/live-check.sh "sqlserver://sa:NookTest123!@localhost:1433/master"

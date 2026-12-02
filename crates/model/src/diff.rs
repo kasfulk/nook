@@ -306,9 +306,18 @@ fn normalize(t: &str) -> String {
         "char" | "character" => "char",
         "float8" | "double precision" | "double" => "double",
         "float4" | "real" => "real",
-        "numeric" | "decimal" => "numeric",
+        "numeric" | "decimal" | "money" | "smallmoney" => "numeric",
+        // T-SQL spellings for the same shapes the other engines have.
+        "nvarchar" | "national character varying" => "varchar",
+        "nchar" | "national character" => "char",
+        "bit" => "boolean",
+        "uniqueidentifier" => "text",
         "timestamptz" | "timestamp with time zone" => "timestamp",
-        "timestamp" | "timestamp without time zone" | "datetime" => "timestamp",
+        "timestamp"
+        | "timestamp without time zone"
+        | "datetime"
+        | "datetime2"
+        | "smalldatetime" => "timestamp",
         "text" | "longtext" | "mediumtext" | "clob" => "text",
         other => other,
     }

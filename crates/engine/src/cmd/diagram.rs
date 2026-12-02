@@ -288,12 +288,7 @@ fn forward_engineer(session: &mut crate::Session, p: &crate::Params) -> Result<s
         return Err(Error::config("the model has no tables to engineer"));
     }
     let index = session.resolve_conn(p)?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "forward engineering")?;
     let statements = nook_model::forward_engineer(&doc, dialect)?;
     let script = statements.join("\n");
     let out = p.str_opt("path");

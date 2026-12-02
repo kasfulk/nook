@@ -1,4 +1,4 @@
-//! DDL for all three dialects: the table designer, the structure diff and the dump all call these.
+//! DDL for every dialect: the table designer, the structure diff and the dump all call these.
 
 use nook_core::{quote_ident, quote_qualified, sql_literal, Dialect, Error, Result, Value};
 
@@ -9,7 +9,11 @@ use crate::{Column, ForeignKey, Index, Table};
 pub fn column_ddl(col: &Column, dialect: Dialect, inline_pk: bool) -> String {
     let mut ty = col.type_name.trim().to_string();
     if ty.is_empty() {
-        ty = "TEXT".into();
+        // T-SQL has no TEXT type; nvarchar(max) is its unbounded string.
+        ty = match dialect {
+            Dialect::SqlServer => "nvarchar(max)".into(),
+            _ => "TEXT".into(),
+        };
     }
     if col.auto_increment {
         match dialect {
@@ -31,6 +35,18 @@ pub fn column_ddl(col: &Column, dialect: Dialect, inline_pk: bool) -> String {
                     };
                 }
             }
+            Dialect::SqlServer => {
+                // IDENTITY attaches only to an integer column, and T-SQL wants NOT NULL before
+                // the key clause; the arm carries both so the inline primary key stays valid.
+                let int = ty.to_ascii_lowercase();
+                if !matches!(int.as_str(), "int" | "bigint" | "smallint" | "tinyint") {
+                    ty = "int".into();
+                }
+                ty.push_str(" IDENTITY(1,1)");
+                if !col.nullable && inline_pk {
+                    ty.push_str(" NOT NULL");
+                }
+            }
             Dialect::MySql => {}
         }
     }
@@ -43,13 +59,16 @@ pub fn column_ddl(col: &Column, dialect: Dialect, inline_pk: bool) -> String {
             match dialect {
                 Dialect::Sqlite => out.push_str(" AUTOINCREMENT"),
                 Dialect::MySql => out.push_str(" AUTO_INCREMENT"),
-                Dialect::Postgres => {}
+                // T-SQL: IDENTITY already sits on the column type above.
+                Dialect::SqlServer | Dialect::Postgres => {}
             }
         }
     } else if col.auto_increment && dialect == Dialect::MySql {
         out.push_str(" AUTO_INCREMENT");
     }
-    if !(col.nullable || inline_pk && dialect == Dialect::Sqlite) {
+    // SQLite and SQL Server take NOT NULL outside the key clause for an inline key (T-SQL's
+    // identity arm already emitted it), so the key column does not get a second one here.
+    if !(col.nullable || inline_pk && matches!(dialect, Dialect::Sqlite | Dialect::SqlServer)) {
         out.push_str(" NOT NULL");
     }
     if let Some(d) = &col.default {
@@ -198,8 +217,10 @@ pub fn drop_table_cascade(schema: Option<&str>, table: &str, dialect: Dialect) -
     let target = quote_qualified(schema, table, dialect);
     match dialect {
         Dialect::Postgres => format!("DROP TABLE IF EXISTS {target} CASCADE;"),
-        Dialect::MySql => format!("DROP TABLE IF EXISTS {target};"),
-        Dialect::Sqlite => format!("DROP TABLE IF EXISTS {target};"),
+        // T-SQL has no CASCADE; the server refuses when dependants exist.
+        Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => {
+            format!("DROP TABLE IF EXISTS {target};")
+        }
     }
 }
 
@@ -207,7 +228,7 @@ pub fn truncate_table(schema: Option<&str>, table: &str, dialect: Dialect) -> St
     let target = quote_qualified(schema, table, dialect);
     match dialect {
         Dialect::Sqlite => format!("DELETE FROM {target};"),
-        Dialect::MySql => format!("TRUNCATE TABLE {target};"),
+        Dialect::MySql | Dialect::SqlServer => format!("TRUNCATE TABLE {target};"),
         Dialect::Postgres => format!("TRUNCATE TABLE {target} RESTART IDENTITY CASCADE;"),
     }
 }
@@ -293,10 +314,55 @@ pub fn upsert_statement(
                 )
             }
         }
+        Dialect::SqlServer => {
+            // MERGE is the single-statement upsert T-SQL has. The source row is a one-row VALUES
+            // table named for its columns, so the ON clause can name the key and the INSERT side
+            // can read every value back as `src.<col>`.
+            let on = key
+                .iter()
+                .map(|c| {
+                    let col = quote_ident(c, dialect);
+                    format!("t.{col} = src.{col}")
+                })
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let src_values = columns
+                .iter()
+                .map(|c| format!("src.{}", quote_ident(c, dialect)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let matched = if updating.is_empty() {
+                String::new()
+            } else {
+                let sets = updating
+                    .iter()
+                    .map(|c| {
+                        let col = quote_ident(c, dialect);
+                        format!("t.{col} = src.{col}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("WHEN MATCHED THEN UPDATE SET {sets} ")
+            };
+            format!(
+                "MERGE INTO {target} AS t USING (VALUES ({literals})) AS src ({column_list}) \
+                 ON {on} {matched}WHEN NOT MATCHED THEN INSERT ({column_list}) VALUES ({src_values});"
+            )
+        }
     }
 }
 
 pub fn rename_table(schema: Option<&str>, from: &str, to: &str, dialect: Dialect) -> String {
+    if dialect == Dialect::SqlServer {
+        // T-SQL renames through the sp_rename procedure: the old name is a quoted object path,
+        // the new name is bare (no schema, no brackets).
+        let target = quote_qualified(schema, from, dialect);
+        return format!(
+            "EXEC sp_rename {}, {};",
+            sql_literal(&Value::Text(target), dialect),
+            sql_literal(&Value::Text(to.to_string()), dialect)
+        );
+    }
     // Postgres and SQLite take a bare target name; MySQL allows a qualified one.
     let (target, dest) = match dialect {
         Dialect::MySql => (
@@ -312,8 +378,14 @@ pub fn rename_table(schema: Option<&str>, from: &str, to: &str, dialect: Dialect
 }
 
 pub fn add_column(schema: Option<&str>, table: &str, col: &Column, dialect: Dialect) -> String {
+    // T-SQL spells it `ADD <column>`; the COLUMN keyword is not accepted.
+    let add = if dialect == Dialect::SqlServer {
+        "ADD"
+    } else {
+        "ADD COLUMN"
+    };
     format!(
-        "ALTER TABLE {} ADD COLUMN {};",
+        "ALTER TABLE {} {add} {};",
         quote_qualified(schema, table, dialect),
         column_ddl(col, dialect, false)
     )
@@ -346,6 +418,16 @@ pub fn rename_column(
             quote_ident(from, dialect),
             quote_ident(to, dialect)
         ),
+        // T-SQL renames a column with sp_rename: the old path is `schema.table.column`, the new
+        // name is bare, and the trailing 'COLUMN' says what kind of object it is.
+        Dialect::SqlServer => {
+            let old = format!("{}.{}", target, quote_ident(from, dialect));
+            format!(
+                "EXEC sp_rename {}, {}, 'COLUMN';",
+                sql_literal(&Value::Text(old), dialect),
+                sql_literal(&Value::Text(to.to_string()), dialect)
+            )
+        }
         // SQLite has supported RENAME COLUMN since 3.25.
         Dialect::Sqlite => format!(
             "ALTER TABLE {target} RENAME COLUMN {} TO {};",
@@ -371,6 +453,10 @@ pub fn alter_column_type(
         )),
         Dialect::MySql => Ok(format!(
             "ALTER TABLE {target} MODIFY COLUMN {} {new_type};",
+            quote_ident(column, dialect)
+        )),
+        Dialect::SqlServer => Ok(format!(
+            "ALTER TABLE {target} ALTER COLUMN {} {new_type};",
             quote_ident(column, dialect)
         )),
         Dialect::Sqlite => Err(Error::unsupported(
@@ -403,6 +489,12 @@ pub fn set_nullable(
             quote_ident(column, dialect),
             if nullable { " NULL" } else { " NOT NULL" }
         )),
+        // T-SQL restates the type and the nullability in one ALTER COLUMN.
+        Dialect::SqlServer => Ok(format!(
+            "ALTER TABLE {target} ALTER COLUMN {} {type_name} {};",
+            quote_ident(column, dialect),
+            if nullable { "NULL" } else { "NOT NULL" }
+        )),
         Dialect::Sqlite => Err(Error::unsupported(
             "SQLite cannot change NOT NULL in place; rebuild the table",
         )),
@@ -428,6 +520,11 @@ pub fn set_default(
                 format!("SET DEFAULT {value}")
             }
         ),
+        Dialect::SqlServer => {
+            return Err(Error::unsupported(
+                "T-SQL defaults are named constraints; drop and recreate the constraint instead",
+            ))
+        }
         Dialect::MySql | Dialect::Sqlite => {
             return Err(Error::unsupported(format!(
                 "{} cannot change a default in place{}",
@@ -471,7 +568,7 @@ pub fn add_primary_key(
 
 pub fn drop_index(schema: Option<&str>, table: &str, index: &str, dialect: Dialect) -> String {
     match dialect {
-        Dialect::MySql => format!(
+        Dialect::MySql | Dialect::SqlServer => format!(
             "DROP INDEX {} ON {};",
             quote_ident(index, dialect),
             quote_qualified(schema, table, dialect)
@@ -485,6 +582,7 @@ pub fn dialect_label(d: Dialect) -> &'static str {
         Dialect::Sqlite => "SQLite",
         Dialect::Postgres => "PostgreSQL",
         Dialect::MySql => "MySQL",
+        Dialect::SqlServer => "SQL Server",
     }
 }
 
@@ -512,6 +610,12 @@ pub fn create_trigger(
         Dialect::MySql => format!(
             "CREATE TRIGGER {quoted} {timing} {events} ON {target} FOR EACH ROW\nBEGIN\n{body}\nEND;"
         ),
+        // T-SQL has no FOR EACH ROW and no BEFORE timing: AFTER or INSTEAD OF, body behind AS.
+        // The trigger name is schema-qualified: a bare name lands in the caller's default schema.
+        Dialect::SqlServer => format!(
+            "CREATE TRIGGER {} ON {target} {timing} {events}\nAS\nBEGIN\n{body}\nEND;",
+            quote_qualified(schema, name, dialect)
+        ),
     }
 }
 
@@ -529,6 +633,11 @@ pub fn drop_trigger(schema: Option<&str>, name: &str, table: &str, dialect: Dial
                 quote_qualified(schema, table, dialect)
             )
         }
+        // T-SQL drops the schema-qualified trigger name, not the bare helper's.
+        Dialect::SqlServer => format!(
+            "DROP TRIGGER IF EXISTS {};",
+            quote_qualified(schema, name, dialect)
+        ),
         Dialect::MySql => format!("DROP TRIGGER IF EXISTS {target};"),
     }
 }
@@ -551,6 +660,8 @@ pub fn create_routine(
         (Dialect::Postgres, _) => format!("CREATE OR REPLACE PROCEDURE {target} {body}"),
         (Dialect::MySql, "function") => format!("CREATE FUNCTION {target} {body}"),
         (Dialect::MySql, _) => format!("CREATE PROCEDURE {target} {body}"),
+        (Dialect::SqlServer, "function") => format!("CREATE OR ALTER FUNCTION {target} {body}"),
+        (Dialect::SqlServer, _) => format!("CREATE OR ALTER PROCEDURE {target} {body}"),
         // SQLite has no stored functions: routes go through `create_function` at connection
         // time, not DDL, so this arm only exists to keep the match total.
         (Dialect::Sqlite, _) => format!("CREATE TRIGGER {target} {body}"),
@@ -635,6 +746,114 @@ mod tests {
         assert!(create_table(&t, Dialect::Postgres).contains("\"id\" bigserial"));
         assert!(create_table(&t, Dialect::MySql).contains("AUTO_INCREMENT"));
         assert!(create_table(&t, Dialect::Sqlite).contains("INTEGER PRIMARY KEY AUTOINCREMENT"));
+    }
+
+    #[test]
+    fn tsql_ddl_shapes() {
+        let mut t = Table::new(Some("dbo".into()), "users");
+        let mut id = Column::new("id", "int");
+        id.primary_key = true;
+        id.nullable = false;
+        id.auto_increment = true;
+        t.columns.push(id);
+        t.columns.push(Column::new("email", "nvarchar(120)"));
+        let create = create_table(&t, Dialect::SqlServer);
+        assert!(
+            create.starts_with("CREATE TABLE [dbo].[users] ("),
+            "{create}"
+        );
+        assert!(
+            create.contains("[id] int IDENTITY(1,1) NOT NULL PRIMARY KEY"),
+            "{create}"
+        );
+
+        assert_eq!(
+            truncate_table(Some("dbo"), "users", Dialect::SqlServer),
+            "TRUNCATE TABLE [dbo].[users];"
+        );
+        assert_eq!(
+            rename_table(Some("dbo"), "users", "people", Dialect::SqlServer),
+            "EXEC sp_rename N'[dbo].[users]', N'people';"
+        );
+        assert_eq!(
+            rename_column(Some("dbo"), "users", "email", "mail", Dialect::SqlServer).expect("tsql"),
+            "EXEC sp_rename N'[dbo].[users].[email]', N'mail', 'COLUMN';"
+        );
+        assert_eq!(
+            drop_index(Some("dbo"), "users", "ix_email", Dialect::SqlServer),
+            "DROP INDEX [ix_email] ON [dbo].[users];"
+        );
+        assert_eq!(
+            add_column(
+                Some("dbo"),
+                "users",
+                &Column::new("note", "nvarchar(max)"),
+                Dialect::SqlServer
+            ),
+            "ALTER TABLE [dbo].[users] ADD [note] nvarchar(max);"
+        );
+        assert!(set_nullable(
+            Some("dbo"),
+            "users",
+            "email",
+            true,
+            "nvarchar(120)",
+            Dialect::SqlServer
+        )
+        .expect("tsql")
+        .contains("ALTER COLUMN [email] nvarchar(120) NULL;"));
+        assert!(set_default(
+            Some("dbo"),
+            "users",
+            "email",
+            Some("''"),
+            Dialect::SqlServer
+        )
+        .is_err());
+
+        let merge = upsert_statement(
+            Some("dbo"),
+            "users",
+            &["id".into(), "email".into()],
+            &["id".into()],
+            &[Value::Int(1), Value::Text("a@b".into())],
+            Dialect::SqlServer,
+        );
+        assert!(
+            merge.starts_with(
+                "MERGE INTO [dbo].[users] AS t USING (VALUES (1, N'a@b')) AS src ([id], [email])"
+            ),
+            "{merge}"
+        );
+        assert!(merge.contains("ON t.[id] = src.[id]"), "{merge}");
+        assert!(
+            merge.contains("WHEN MATCHED THEN UPDATE SET t.[email] = src.[email]"),
+            "{merge}"
+        );
+        assert!(
+            merge.contains(
+                "WHEN NOT MATCHED THEN INSERT ([id], [email]) VALUES (src.[id], src.[email]);"
+            ),
+            "{merge}"
+        );
+
+        assert_eq!(
+            create_trigger(
+                Some("dbo"),
+                "touch",
+                "users",
+                "AFTER",
+                "UPDATE",
+                "UPDATE users SET touched = 1;",
+                Dialect::SqlServer,
+            ),
+            "CREATE TRIGGER [dbo].[touch] ON [dbo].[users] AFTER UPDATE\nAS\nBEGIN\nUPDATE users SET touched = 1;\nEND;"
+        );
+        assert_eq!(
+            drop_trigger(Some("dbo"), "touch", "users", Dialect::SqlServer),
+            "DROP TRIGGER IF EXISTS [dbo].[touch];"
+        );
+        assert_eq!(dialect_label(Dialect::SqlServer), "SQL Server");
     }
 
     #[test]

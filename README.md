@@ -5,8 +5,7 @@
 <h1 align="center">Nook</h1>
 
 <p align="center">
-  <strong>Database administration for SQLite, PostgreSQL and MySQL — native, fast, and drivable by agents.</strong><br>
-  A Navicat-style workbench in one Rust codebase: a desktop app, a CLI, and an MCP server.
+  <strong>Database administration for SQLite, PostgreSQL, MySQL, SQL Server, Redis and MongoDB — native, fast, and drivable by agents.</strong><br>
 </p>
 
 <p align="center">
@@ -16,14 +15,15 @@
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey" alt="macOS, Linux and Windows">
 </p>
 
-Nook is a database workbench that stays out of the way. Open a SQLite file, a PostgreSQL server or a
-MySQL database, browse it, edit rows, write SQL, design tables, move data between engines, back it up,
+Nook is a database workbench that stays out of the way. Open a SQLite file, a PostgreSQL server, a
+MySQL database, a SQL Server, a Redis instance or a MongoDB, browse it, edit rows, write SQL (or
+RESP commands, or JSON run-command documents), design tables, move data between engines, back it up,
 schedule the boring parts, and let an agent drive the same commands — without a browser, an account,
 or a cloud round trip.
 
 Connections, browsing, data grid, SQL editor, design tools, transfer, sync, backup, scheduler,
 monitor, privileges, reports, ER diagrams and test-data generation: every action is a registered
-command, shared by all three surfaces.
+command, shared by all surfaces.
 
 ## A look inside
 
@@ -57,15 +57,15 @@ cargo run -p nook -- --demo
 
 | Area | What you get |
 |---|---|
-| **Connections** | SQLite files, PostgreSQL, MySQL/MariaDB; SSH tunnel through the system `ssh`; SSL modes (`disable`/`prefer`/`require`/`verify-ca`/`verify-full`); read-only profiles; passwords in the OS keychain (`security` on macOS, `secret-tool` on Linux); connection groups; saved profiles in JSON |
+| **Connections** | SQLite files, PostgreSQL, MySQL/MariaDB, SQL Server, Redis, MongoDB; SSH tunnel through the system `ssh`; SSL modes (`disable`/`prefer`/`require`/`verify-ca`/`verify-full`); read-only profiles; passwords in the OS keychain (`security` on macOS, `secret-tool` on Linux); connection groups; saved profiles in JSON |
 | **Browse** | Catalog read in one pass: schemas, tables, views, columns, types, defaults, comments, indexes, foreign keys, row estimates and sizes |
 | **Data grid** | Paging, sort by any column, `WHERE` filter, inline cell editing with type coercion, insert/duplicate/delete/`NULL`, a pending-changes list showing the exact statements, one-transaction apply with rollback on first failure |
-| **Query editor** | Multi-statement scripts, run statement at cursor, formatter, completion from the live catalog, `EXPLAIN`/`EXPLAIN ANALYZE`, history, snippets, transactions |
+| **Query editor** | Multi-statement scripts, run statement at cursor, formatter, completion from the live catalog, `EXPLAIN`/`EXPLAIN ANALYZE`, history, snippets, transactions; RESP command lines on Redis, JSON run-command documents on MongoDB |
 | **AI** | Natural-language prompt to SQL across 7 providers — OpenAI, Anthropic, DeepSeek, Kimi, GLM, Ollama, vLLM — each with its own base URL; `@table` in the prompt expands to that table's columns, keys and indexes; API keys in the login keychain, never in the profile file |
 | **Design** | Create, copy, rename, drop tables; add/drop/rename/retype columns; nullability and defaults; indexes; foreign keys; views; object DDL; object search |
-| **Transfer** | Copy tables between any two connections, across engines (SQLite ↔ PostgreSQL ↔ MySQL), with page-batched transactions and a per-table report |
+| **Transfer** | Copy tables between any two connections, across engines (SQLite ↔ PostgreSQL ↔ MySQL ↔ SQL Server), with page-batched transactions and a per-table report |
 | **Synchronize** | Row-level data sync by primary key (dry run first), structure comparison that emits DDL, structure sync with destructive steps gated |
-| **Backup** | Portable `.sql` scripts for SQLite, `pg_dump`/`mysqldump` for servers, restore in either direction, backup list |
+| **Backup** | Portable `.sql` scripts for SQLite and SQL Server, `pg_dump`/`mysqldump` for the other servers, restore in either direction, backup list |
 | **Automation** | Jobs with a schedule (`03:00`, `every 15m`, manual), one command each, in-app scheduler tick, `nook-cli job serve` for cron, run log with durations |
 | **Monitor** | Process list with kill, server status, server variables with filter, dashboard of the biggest tables |
 | **Privileges** | Users and roles, grants, create/drop users, set passwords, grant/revoke |
@@ -90,7 +90,9 @@ printf '%s' "$OPENAI_API_KEY" | nook-cli ai key openai           # the key comes
 ```
 
 A connection is a saved profile name or a URI: `sqlite:./app.db`,
-`postgres://user:pass@127.0.0.1:5432/shop`, `mysql://root@127.0.0.1/shop`.
+`postgres://user:pass@127.0.0.1:5432/shop`, `mysql://root@127.0.0.1/shop`,
+`sqlserver://sa:pass@127.0.0.1:1433/master`, `redis://127.0.0.1:6379/0`,
+`mongodb://127.0.0.1:27017/test`.
 Run `nook-cli help` (or `cargo run -p nook-cli -- help`) for the full command list.
 
 ```sh
@@ -131,7 +133,7 @@ how to send a change.
 | L0 | `nook-core` | errors, cell type, connection profiles, identifiers and literals per dialect |
 | L1 | `nook-model` | catalog, result sets, grid edit plans, structure diffs, DDL, ER layout |
 | L2 | `nook-ai` | chat client for the 7 providers, two wire formats, `@table` prompt context |
-| L2 | `nook-drivers` | `Driver` trait; SQLite, PostgreSQL, MySQL; transfer, sync, dump, backup |
+| L2 | `nook-drivers` | `Driver` trait (`Option<Dialect>` for non-SQL engines); SQLite, PostgreSQL, MySQL, SQL Server, Redis, MongoDB; transfer, sync, dump, backup |
 | L3 | `nook-engine` | sessions, command registry, feature catalog, parity, jobs, data generation, reports |
 | L4 | `nook-mcp` | MCP server over stdio |
 | L5 | `nook-ui` | egui front end, dialogs, control channel, `--shot` |

@@ -49,6 +49,15 @@ pub fn commands() -> Vec<CommandSpec> {
         CommandSpec::new("conn.groups", "Connection groups", "Connection", groups),
         CommandSpec::new("conn.parseUri", "Parse a connection string", "Connection", parse_uri)
             .params(r#"{"uri":"postgres://user:pass@host:5432/db"}"#),
+        CommandSpec::new("conn.sqlserver", "SQL Server connection", "Connection", sqlserver_probe)
+            .params(r#"{"uri":"sqlserver://user:pass@host:1433/db"}"#)
+            .help("Connect, read the server version and edition, disconnect."),
+        CommandSpec::new("conn.redis", "Redis connection", "Connection", redis_probe)
+            .params(r#"{"uri":"redis://user:pass@host:6379/0"}"#)
+            .help("Connect, read INFO and disconnect."),
+        CommandSpec::new("conn.mongodb", "MongoDB connection", "Connection", mongodb_probe)
+            .params(r#"{"uri":"mongodb://user:pass@host:27017/db"}"#)
+            .help("Connect, read buildInfo and list databases, disconnect."),
         CommandSpec::new("conn.pin", "Pin connection in the tree", "Connection", pin)
             .params(r#"{"conn":"local","pinned":true}"#),
         CommandSpec::new("conn.reorder", "Set the tree order", "Connection", reorder)
@@ -563,6 +572,70 @@ fn set_ssl(session: &mut Session, p: &crate::Params) -> Result<serde_json::Value
 
 fn groups(session: &mut Session, _p: &crate::Params) -> Result<serde_json::Value> {
     Ok(json!({ "groups": session.profiles.groups() }))
+}
+
+/// `conn.sqlserver`: `{"uri":"sqlserver://user:pass@host:1433/db"}` -> `{version, edition, database}`.
+/// Parse, open, read `server_info`, close. The junk-parameter sweep runs this with nonsense, so
+/// every failure is a plain error, never a panic.
+fn sqlserver_probe(_session: &mut Session, p: &crate::Params) -> Result<serde_json::Value> {
+    let uri = p.str_arg("uri")?;
+    let cfg = ConnectionConfig::parse(&uri).map_err(Error::config)?;
+    if cfg.kind != DriverKind::SqlServer {
+        return Err(Error::config("conn.sqlserver needs a sqlserver:// URI"));
+    }
+    let mut driver = nook_drivers::open(&cfg)?;
+    let info = driver.server_info()?;
+    let edition = driver
+        .run(
+            "SELECT CONVERT(nvarchar(max), SERVERPROPERTY('Edition'))",
+            1,
+        )
+        .ok()
+        .and_then(|rs| rs.rows.first().and_then(|r| r.first().map(|v| v.as_text())))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "SQL Server".to_string());
+    driver.close();
+    Ok(json!({"version": info.version, "edition": edition, "database": info.database}))
+}
+
+/// `conn.redis`: `{"uri":"redis://host:6379/0"}` -> `{version, mode, db, keys}`.
+/// Parse, open, read INFO, close. The junk-parameter sweep runs this with nonsense, so
+/// every failure is a plain error, never a panic.
+fn redis_probe(_session: &mut Session, p: &crate::Params) -> Result<serde_json::Value> {
+    let uri = p.str_arg("uri")?;
+    let cfg = ConnectionConfig::parse(&uri).map_err(Error::config)?;
+    if cfg.kind != DriverKind::Redis {
+        return Err(Error::config("conn.redis needs a redis:// URI"));
+    }
+    let mut driver = nook_drivers::open(&cfg)?;
+    let info = driver.server_info()?;
+    let keys = driver
+        .run("DBSIZE", 1)
+        .ok()
+        .and_then(|rs| rs.rows.first().and_then(|r| r.first().map(|v| v.as_text())))
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let db = driver.current_database().unwrap_or_default();
+    driver.close();
+    Ok(json!({"version": info.version, "mode": info.driver, "db": db, "keys": keys}))
+}
+
+/// `conn.mongodb`: `{"uri":"mongodb://host:27017/db"}` -> `{version, driver, database, databases}`.
+/// Parse, open, read `server_info` plus the database list, close. The junk-parameter sweep runs
+/// this with nonsense, so every failure is a plain error, never a panic.
+fn mongodb_probe(_session: &mut Session, p: &crate::Params) -> Result<serde_json::Value> {
+    let uri = p.str_arg("uri")?;
+    let cfg = ConnectionConfig::parse(&uri).map_err(Error::config)?;
+    if cfg.kind != DriverKind::Mongo {
+        return Err(Error::config("conn.mongodb needs a mongodb:// URI"));
+    }
+    let mut driver = nook_drivers::open(&cfg)?;
+    let info = driver.server_info()?;
+    let databases = driver.databases().map(|d| d.len()).unwrap_or(0);
+    driver.close();
+    Ok(
+        json!({"version": info.version, "driver": info.driver, "database": info.database, "databases": databases}),
+    )
 }
 
 fn parse_uri(_session: &mut Session, p: &crate::Params) -> Result<serde_json::Value> {

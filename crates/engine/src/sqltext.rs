@@ -527,6 +527,8 @@ pub enum BindStyle {
     Question,
     /// `$1`, `$2` — Postgres.
     Dollar,
+    /// `@p1`, `@p2` — SQL Server (tiberius names its parameters positionally).
+    AtP,
 }
 
 /// Rewrite a script's placeholders into the driver's positional form, returning the SQL and the
@@ -543,6 +545,7 @@ pub fn bind_placeholders(sql: &str, style: BindStyle) -> (String, Vec<Option<Str
         match style {
             BindStyle::Question => "?".to_string(),
             BindStyle::Dollar => format!("${}", slots.len()),
+            BindStyle::AtP => format!("@p{}", slots.len()),
         }
     };
     let mut index = 0;
@@ -1422,5 +1425,10 @@ mod tests {
             bind_placeholders("select ? as a, x::int as b, ? as c", BindStyle::Question);
         assert_eq!(sql, "select ? as a, x::int as b, ? as c");
         assert_eq!(slots, vec![None, None]);
+
+        let (sql, slots) =
+            bind_placeholders("select * from u where a = :x and b = ?", BindStyle::AtP);
+        assert_eq!(sql, "select * from u where a = @p1 and b = @p2");
+        assert_eq!(slots, vec![Some("x".to_string()), None]);
     }
 }

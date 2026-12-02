@@ -11,6 +11,17 @@ use crate::Driver;
 /// How many rows one page of a transfer holds, and one transaction commits.
 pub const PAGE_ROWS: usize = 2_000;
 
+/// A transfer/sync/dump target must speak SQL: refuse the operation naming that instead of
+/// generating statements against a non-SQL engine. (`driver.dialect()` is `None`.)
+pub fn require_dialect(driver: &dyn Driver, what: &str) -> Result<Dialect> {
+    driver.dialect().ok_or_else(|| {
+        Error::unsupported(format!(
+            "{} does not speak SQL — {what} needs SQL",
+            driver.kind().label()
+        ))
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransferOptions {
     /// Create target tables that do not exist, from the source catalog.
@@ -134,7 +145,7 @@ pub fn transfer_table(
         table: table.key(),
         ..TableReport::default()
     };
-    let dst_dialect = dst.dialect();
+    let dst_dialect = require_dialect(dst, "a transfer")?;
 
     if opts.drop_target {
         dst.run(
@@ -236,7 +247,32 @@ pub fn transfer_table(
             &table.name,
             dst_dialect,
         );
+        // SQL Server rejects explicit identity values unless IDENTITY_INSERT is on for the table;
+        // the destination catalog knows whether this table has one.
+        let wrap_identity = dst_dialect == nook_core::Dialect::SqlServer
+            && dst
+                .catalog()
+                .ok()
+                .and_then(|c| {
+                    c.find_table(dst_schema, &table.name)
+                        .map(|t| t.has_identity())
+                })
+                .unwrap_or(false);
         dst.begin()?;
+        if wrap_identity {
+            dst.run(
+                &format!(
+                    "SET IDENTITY_INSERT {} ON",
+                    nook_core::quote_qualified(
+                        dst_schema.or(table.schema.as_deref()),
+                        &table.name,
+                        dst_dialect
+                    )
+                ),
+                0,
+            )?;
+            report.statements += 1;
+        }
         for stmt in script.lines().filter(|l| !l.trim().is_empty()) {
             if let Err(e) = dst.run(stmt.trim_end_matches(';'), 0) {
                 let _ = dst.rollback();
@@ -247,6 +283,20 @@ pub fn transfer_table(
                 progress(&format!("  page at row {offset} failed: {e}"));
                 return Ok(report);
             }
+            report.statements += 1;
+        }
+        if wrap_identity {
+            dst.run(
+                &format!(
+                    "SET IDENTITY_INSERT {} OFF",
+                    nook_core::quote_qualified(
+                        dst_schema.or(table.schema.as_deref()),
+                        &table.name,
+                        dst_dialect
+                    )
+                ),
+                0,
+            )?;
             report.statements += 1;
         }
         dst.commit()?;
@@ -785,7 +835,7 @@ pub fn speed_probe(
             note: "the source table is empty; the batch size is unchanged".to_string(),
         });
     }
-    let dialect = dst.dialect();
+    let dialect = require_dialect(dst, "a speed probe")?;
     let scratch = format!("nook_speed_{}", std::process::id());
     let write_started = Instant::now();
     dst.begin()?;
@@ -1081,8 +1131,8 @@ pub fn bidirectional(
     };
     let forward = plan_rows(a, b, a_catalog, tables, None, crate::MAX_ROWS)?;
     let backward = plan_rows(b, a, b_catalog, tables, None, crate::MAX_ROWS)?;
-    let dialect_a = a.dialect();
-    let dialect_b = b.dialect();
+    let dialect_a = require_dialect(a, "sync")?;
+    let dialect_b = require_dialect(b, "sync")?;
 
     for (i, fwd) in forward.iter().enumerate() {
         let back = backward.iter().find(|t| t.table == fwd.table);
@@ -1224,7 +1274,7 @@ pub fn sync_data(
         .cloned()
         .collect();
     let dst_catalog = dst.catalog()?;
-    let dialect = dst.dialect();
+    let dialect = require_dialect(dst, "sync")?;
 
     for table in &selected {
         let pk = table.primary_key();
@@ -1306,7 +1356,7 @@ pub fn dump_script(
     max_rows: usize,
     progress: &mut dyn FnMut(&str),
 ) -> Result<String> {
-    let dialect = driver.dialect();
+    let dialect = require_dialect(driver, "dump")?;
     let kind = driver.kind();
     let mut out = String::new();
     out.push_str(&format!(
@@ -1369,7 +1419,20 @@ pub fn dump_script(
                 break;
             }
             let fetched = page.rows.len();
+            let has_identity = table.has_identity();
+            if dialect == nook_core::Dialect::SqlServer && has_identity {
+                out.push_str(&format!(
+                    "SET IDENTITY_INSERT {} ON;\n",
+                    nook_core::quote_qualified(table.schema.as_deref(), &table.name, dialect)
+                ));
+            }
             out.push_str(&page.to_sql_inserts(table.schema.as_deref(), &table.name, dialect));
+            if dialect == nook_core::Dialect::SqlServer && has_identity {
+                out.push_str(&format!(
+                    "SET IDENTITY_INSERT {} OFF;\n",
+                    nook_core::quote_qualified(table.schema.as_deref(), &table.name, dialect)
+                ));
+            }
             total += fetched;
             offset += fetched;
             if fetched < want {

@@ -9,6 +9,7 @@ pub enum Dialect {
     Sqlite,
     Postgres,
     MySql,
+    SqlServer,
 }
 
 /// A database family. The last four are catalogued enterprise types DataCraft can list but not yet open.
@@ -31,6 +32,7 @@ impl DriverKind {
             DriverKind::Sqlite => Some(Dialect::Sqlite),
             DriverKind::Postgres => Some(Dialect::Postgres),
             DriverKind::MySql | DriverKind::MariaDb => Some(Dialect::MySql),
+            DriverKind::SqlServer => Some(Dialect::SqlServer),
             _ => None,
         }
     }
@@ -63,7 +65,13 @@ impl DriverKind {
     pub fn implemented(self) -> bool {
         matches!(
             self,
-            DriverKind::Sqlite | DriverKind::Postgres | DriverKind::MySql | DriverKind::MariaDb
+            DriverKind::Sqlite
+                | DriverKind::Postgres
+                | DriverKind::MySql
+                | DriverKind::MariaDb
+                | DriverKind::SqlServer
+                | DriverKind::Redis
+                | DriverKind::Mongo
         )
     }
     pub fn parse(s: &str) -> Option<DriverKind> {
@@ -280,15 +288,39 @@ impl ConnectionConfig {
     pub fn uri(&self) -> String {
         match self.kind {
             DriverKind::Sqlite => self.file.clone(),
+            DriverKind::Redis => {
+                let (host, port) = self.target();
+                let db = if self.database.is_empty() {
+                    "0"
+                } else {
+                    self.database.as_str()
+                };
+                let credentials = if self.user.is_empty() && self.password.is_none() {
+                    String::new()
+                } else {
+                    let user = url_encode(&self.user);
+                    let pass = url_encode(self.password.as_deref().unwrap_or(""));
+                    if self.user.is_empty() {
+                        format!(":{pass}@")
+                    } else if self.password.is_none() {
+                        format!("{user}@")
+                    } else {
+                        format!("{user}:{pass}@")
+                    }
+                };
+                format!("redis://{credentials}{host}:{port}/{db}")
+            }
             _ => {
                 let (host, port) = self.target();
+                // SQLite keeps its path; every server kind is `scheme://user:pass@host:port/db`.
+                let scheme = match self.kind {
+                    DriverKind::SqlServer => "sqlserver",
+                    DriverKind::Mongo => "mongodb",
+                    DriverKind::Oracle => "oracle",
+                    _ => "mysql",
+                };
                 format!(
-                    "{}://{}:{}@{}:{}/{}",
-                    if self.kind == DriverKind::Postgres {
-                        "postgres"
-                    } else {
-                        "mysql"
-                    },
+                    "{scheme}://{}:{}@{}:{}/{}",
                     url_encode(&self.user),
                     url_encode(self.password.as_deref().unwrap_or("")),
                     host,

@@ -100,6 +100,12 @@ pub fn backup_plan(
     let (host, port) = cfg.target();
     match cfg.kind {
         DriverKind::Sqlite => Ok(Plan::InProcess),
+        DriverKind::SqlServer => {
+            // No vendor tool is bundled here: the engine dumps through `dump_script` with T-SQL
+            // literals and the In-process path replays it. Server-side `BACKUP DATABASE` runs from
+            // the console (`sql.run`), where the user asks for it explicitly.
+            Ok(Plan::InProcess)
+        }
         DriverKind::Postgres => {
             let program = resolve_tool("pg_dump")?;
             let mut args = vec![
@@ -180,7 +186,7 @@ pub fn backup_plan(
 pub fn restore_plan(cfg: &ConnectionConfig, file: &Path) -> Result<Plan> {
     let (host, port) = cfg.target();
     match cfg.kind {
-        DriverKind::Sqlite => {
+        DriverKind::Sqlite | DriverKind::SqlServer => {
             if !file.is_file() {
                 return Err(Error::not_found(format!(
                     "{} is not a file",

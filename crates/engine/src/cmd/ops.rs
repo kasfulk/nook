@@ -359,10 +359,7 @@ fn sync_data_delete(session: &mut Session, p: &Params) -> Result<serde_json::Val
     }
     let mut applied = 0usize;
     if !dry_run {
-        let dialect = {
-            let driver = session.driver_for(to)?;
-            driver.dialect()
-        };
+        let dialect = crate::cmd::require_session_dialect(session, to, "sync")?;
         let statements: Vec<String> = deletes
             .iter()
             .map(|(table, key)| {
@@ -533,10 +530,7 @@ fn structure_changes(
     let (from, to) = pair(session, p)?;
     let source = session.catalog_of(from)?.clone();
     let target = session.catalog_of(to)?.clone();
-    let dialect = {
-        let driver = session.driver_for(to)?;
-        driver.dialect()
-    };
+    let dialect = crate::cmd::require_session_dialect(session, to, "structure diff")?;
     let mut changes = nook_model::diff_catalogs(&source, &target, dialect);
     if !p.bool_opt("include_drops", true) {
         changes.retain(|c| {

@@ -524,7 +524,12 @@ fn count_rows(session: &mut Session, _p: &Params) -> Result<serde_json::Value> {
         if filter.trim().is_empty() {
             driver.count_rows(schema.as_deref(), &table)?
         } else {
-            let dialect = driver.dialect();
+            let dialect = driver.dialect().ok_or_else(|| {
+                Error::unsupported(format!(
+                    "{} does not speak SQL; filtered counts need SQL",
+                    driver.kind().label()
+                ))
+            })?;
             let sql = format!(
                 "SELECT count(*) FROM {} WHERE {}",
                 nook_core::quote_qualified(schema.as_deref(), &table, dialect),
@@ -1342,7 +1347,12 @@ fn export_table(session: &mut Session, p: &Params) -> Result<serde_json::Value> 
         .clamp(1, 5_000_000) as usize;
     let (dialect, result) = {
         let driver = session.driver_for(conn)?;
-        let dialect = driver.dialect();
+        let dialect = driver.dialect().ok_or_else(|| {
+            Error::unsupported(format!(
+                "{} does not speak SQL; export needs SQL",
+                driver.kind().label()
+            ))
+        })?;
         let rs = driver.fetch_table(
             reference.schema.as_deref(),
             &reference.table,
@@ -2059,7 +2069,12 @@ fn expand_reference(
 ) -> Result<serde_json::Value> {
     let sql = {
         let driver = session.driver_for(conn)?;
-        let dialect = driver.dialect();
+        let dialect = driver.dialect().ok_or_else(|| {
+            Error::unsupported(format!(
+                "{} does not speak SQL; following a reference needs SQL",
+                driver.kind().label()
+            ))
+        })?;
         let column = fk
             .ref_columns
             .first()
@@ -2153,7 +2168,7 @@ fn follow_foreign_key(session: &mut Session, p: &Params) -> Result<serde_json::V
         )));
     }
     let target = session.table_of(conn, fk.ref_schema.as_deref(), &fk.ref_table)?;
-    let dialect = session.driver_for(conn)?.dialect();
+    let dialect = crate::cmd::require_session_dialect(session, conn, "expanding a reference")?;
     let key_columns = target.primary_key();
     let reference_column = fk
         .ref_columns

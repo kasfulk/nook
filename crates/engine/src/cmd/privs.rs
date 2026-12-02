@@ -1,4 +1,4 @@
-//! Privileges: users, roles and grants. Postgres and MySQL only — SQLite has no users.
+//! Privileges: users, roles and grants. Postgres, MySQL and SQL Server; SQLite has no users.
 
 use nook_core::{quote_ident, quote_qualified, Dialect, DriverKind, Error, Result};
 use serde_json::json;
@@ -15,7 +15,8 @@ pub fn commands() -> Vec<CommandSpec> {
             .params(r#"{"user":"app","password":"…","can_login":true}"#)
             .help("Postgres: CREATE ROLE. MySQL: CREATE USER 'u'@'host'. Password is not echoed back."),
         CommandSpec::new("priv.dropUser", "Drop user", "Privileges", drop_user)
-            .params(r#"{"user":"app","confirm":true}"#),
+            .params(r#"{"user":"app","confirm":true}"#)
+            .help("Postgres: DROP ROLE. MySQL: DROP USER. SQL Server drops the database user only; the server login it maps stays, because one login can map into several databases."),
         CommandSpec::new("priv.setPassword", "Set password", "Privileges", set_password)
             .params(r#"{"user":"app","password":"…"}"#),
         CommandSpec::new("priv.grant", "Grant", "Privileges", grant)
@@ -39,9 +40,15 @@ fn require_user_server(session: &Session, index: usize) -> Result<DriverKind> {
         .map(|c| c.cfg.kind)
         .ok_or_else(|| Error::not_found("no such connection"))?;
     match kind {
-        DriverKind::Postgres | DriverKind::MySql | DriverKind::MariaDb => Ok(kind),
+        DriverKind::Postgres | DriverKind::MySql | DriverKind::MariaDb | DriverKind::SqlServer => {
+            Ok(kind)
+        }
+        DriverKind::Sqlite => Err(Error::unsupported(
+            "SQLite has no user accounts; it is a file database",
+        )),
+        // Redis and MongoDB authenticate, but neither has a SQL role model: their consoles own it.
         other => Err(Error::unsupported(format!(
-            "{} has no user accounts; it is a file database",
+            "{} has no SQL user accounts; use its own console",
             other.label()
         ))),
     }
@@ -106,6 +113,15 @@ fn roles(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
                  JOIN pg_roles m ON m.oid = am.member \
                  ORDER BY r.rolname, m.rolname"
             }
+            // A role membership row is (role, member); SQL Server spells that view as
+            // sys.database_role_members over two principal ids.
+            DriverKind::SqlServer => {
+                "SELECT r.name AS role, m.name AS member, 0 AS admin_option \
+                 FROM sys.database_role_members rm \
+                 JOIN sys.database_principals r ON r.principal_id = rm.role_principal_id \
+                 JOIN sys.database_principals m ON m.principal_id = rm.member_principal_id \
+                 ORDER BY r.name, m.name"
+            }
             _ => {
                 // `mysql.role_edges` has no `TO_ROLE`: it is (FROM_USER, FROM_HOST) → (TO_USER,
                 // TO_HOST), so the role is the FROM side and the member is the TO side. Naming the
@@ -129,12 +145,7 @@ fn roles(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let member = p.str_arg("member")?;
     // A role name cannot be a bound parameter in GRANT, so it is quoted by the dialect's own rule
     // rather than pasted.
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .unwrap_or(nook_core::Dialect::Postgres);
+    let dialect = crate::cmd::require_session_dialect(session, index, "privilege management")?;
     let sql = match (kind, action.as_str()) {
         (DriverKind::Postgres, "grant") => format!(
             "GRANT {} TO {};",
@@ -143,6 +154,17 @@ fn roles(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
         ),
         (DriverKind::Postgres, _) => format!(
             "REVOKE {} FROM {};",
+            quote_ident(&role, dialect),
+            quote_ident(&member, dialect)
+        ),
+        // T-SQL role membership is ALTER ROLE … ADD/DROP MEMBER; GRANT is for permissions.
+        (DriverKind::SqlServer, "grant") => format!(
+            "ALTER ROLE {} ADD MEMBER {};",
+            quote_ident(&role, dialect),
+            quote_ident(&member, dialect)
+        ),
+        (DriverKind::SqlServer, _) => format!(
+            "ALTER ROLE {} DROP MEMBER {};",
             quote_ident(&role, dialect),
             quote_ident(&member, dialect)
         ),
@@ -175,7 +197,14 @@ fn audit(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     // Refused above for a file database: an audit of principals a file does not have would be an
     // empty table claiming nothing is granted.
     let (kind, _) = kind_and_dialect(session, index)?;
-    let schema = p.str_opt("schema").unwrap_or_else(|| "public".into());
+    // The default schema is the engine's own: public on Postgres, dbo on SQL Server.
+    let schema = p.str_opt("schema").unwrap_or_else(|| {
+        if matches!(kind, DriverKind::SqlServer) {
+            "dbo".into()
+        } else {
+            "public".into()
+        }
+    });
     let sql = match kind {
         DriverKind::Postgres => format!(
             "WITH RECURSIVE membership(member, role, depth) AS ( \
@@ -202,6 +231,40 @@ fn audit(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
              WHERE n.nspname = '{}' AND c.relkind IN ('r','v','m','p') \
              ORDER BY c.relname, principal, privilege",
             schema.replace('\'', "''")
+        ),
+        // T-SQL keeps grants in `sys.database_permissions`. A grant made to a role is
+        // re-attributed to the role's members through the membership CTE, so `via` answers the
+        // same question it does on Postgres. Ownership-derived rights are implicit in T-SQL and
+        // never show up as rows, so `owner` cannot occur here. Only G (GRANT) and W (GRANT WITH
+        // GRANT OPTION) are privileges; a D (DENY) row is the opposite of one and is left out,
+        // since listing it beside a grant would read as permission.
+        DriverKind::SqlServer => format!(
+            "WITH m(role_id, member_id, depth) AS ( \
+               SELECT role_principal_id, member_principal_id, 0 FROM sys.database_role_members \
+               UNION ALL \
+               SELECT rm.role_principal_id, m.member_id, m.depth + 1 \
+               FROM sys.database_role_members rm JOIN m ON rm.member_principal_id = m.role_id \
+               WHERE m.depth < 10 \
+             ) \
+             SELECT o.name AS object, \
+                    COALESCE(holder.name, g.name) AS principal, \
+                    p.permission_name AS privilege, \
+                    CASE \
+                      WHEN g.principal_id = 0 THEN 'public' \
+                      WHEN holder.name IS NOT NULL THEN CONCAT('role:', g.name) \
+                      WHEN g.type = 'R' THEN CONCAT('role:', g.name) \
+                      ELSE 'direct' \
+                    END AS via \
+             FROM sys.database_permissions p \
+             JOIN sys.objects o ON o.object_id = p.major_id \
+             JOIN sys.schemas s ON s.schema_id = o.schema_id \
+             JOIN sys.database_principals g ON g.principal_id = p.grantee_principal_id \
+             LEFT JOIN m ON m.role_id = p.grantee_principal_id \
+             LEFT JOIN sys.database_principals holder ON holder.principal_id = m.member_id \
+             WHERE s.name = '{schema}' AND p.class = 1 AND p.minor_id = 0 \
+               AND p.state IN ('G', 'W') \
+             ORDER BY o.name, principal, privilege",
+            schema = schema.replace('\'', "''")
         ),
         // MySQL 8 has `mysql.role_edges`, so the `via` column is answerable there too. On 5.7 the
         // table does not exist and the union's second arm is empty, which reads as "nothing came
@@ -240,6 +303,31 @@ fn audit(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     }))
 }
 
+/// T-SQL grant scope: `OBJECT::[s].[t]` or `SCHEMA::[s]`. A bare database is a valid MySQL or
+/// Postgres scope but not a T-SQL one, so a grant with neither table nor schema is refused
+/// instead of emitting a statement SQL Server rejects.
+fn tsql_scope(table: Option<&str>, schema: Option<&str>, dialect: Dialect) -> Result<String> {
+    match table {
+        Some(t) => {
+            let reference = crate::TableRef::parse(t);
+            Ok(format!(
+                "OBJECT::{}",
+                quote_qualified(
+                    reference.schema.as_deref().or(schema),
+                    &reference.table,
+                    dialect
+                )
+            ))
+        }
+        None => match schema {
+            Some(s) if !s.is_empty() => Ok(format!("SCHEMA::{}", quote_ident(s, dialect))),
+            _ => Err(Error::config(
+                "pass \"table\" or \"schema\": T-SQL grants are object- or schema-scoped",
+            )),
+        },
+    }
+}
+
 fn mysql_account(p: &Params, user: &str) -> String {
     let host = p.str_opt("host").unwrap_or_else(|| "%".into());
     format!(
@@ -269,6 +357,28 @@ fn create_user(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
             }
             sql.push(';');
             sql
+        }
+        // T-SQL keeps the password on the server login, so a password means CREATE LOGIN first,
+        // then the database user that maps it. No password is a contained user without a login.
+        DriverKind::SqlServer => {
+            let user_q = quote_ident(&user, Dialect::SqlServer);
+            if password.is_empty() {
+                format!("CREATE USER {user_q} WITHOUT LOGIN;")
+            } else if !can_login {
+                return Err(Error::config(
+                    "a SQL Server password belongs to a login: pass \"can_login\": true or drop the password",
+                ));
+            } else {
+                let mut sql = format!(
+                    "CREATE LOGIN {user_q} WITH PASSWORD = '{password}', CHECK_POLICY = OFF; \
+                     CREATE USER {user_q} FOR LOGIN {user_q};",
+                    password = password.replace('\'', "''")
+                );
+                if superuser {
+                    sql.push_str(&format!(" ALTER SERVER ROLE sysadmin ADD MEMBER {user_q};"));
+                }
+                sql
+            }
         }
         _ => {
             let account = mysql_account(p, &user);
@@ -314,6 +424,8 @@ fn drop_user(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let user = p.str_arg("user")?;
     let sql = match kind {
         DriverKind::Postgres => format!("DROP ROLE IF EXISTS {};", quote_ident(&user, dialect)),
+        // A T-SQL user is the database principal; the login it maps stays until dropped there.
+        DriverKind::SqlServer => format!("DROP USER IF EXISTS {};", quote_ident(&user, dialect)),
         _ => format!("DROP USER IF EXISTS {};", mysql_account(p, &user)),
     };
     crate::cmd::run_sql(session, index, &sql, Some(1))?;
@@ -329,6 +441,12 @@ fn set_password(session: &mut Session, p: &Params) -> Result<serde_json::Value> 
     let sql = match kind {
         DriverKind::Postgres => format!(
             "ALTER ROLE {} WITH PASSWORD '{}';",
+            quote_ident(&user, dialect),
+            password.replace('\'', "''")
+        ),
+        // The login owns the password; a database user never holds one.
+        DriverKind::SqlServer => format!(
+            "ALTER LOGIN {} WITH PASSWORD = '{}';",
             quote_ident(&user, dialect),
             password.replace('\'', "''")
         ),
@@ -425,6 +543,13 @@ fn grant(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
                 quote_ident(&user, dialect)
             )
         }
+        DriverKind::SqlServer => {
+            let on = tsql_scope(table.as_deref(), schema.as_deref(), dialect)?;
+            format!(
+                "GRANT {privileges} ON {on} TO {};",
+                quote_ident(&user, dialect)
+            )
+        }
         _ => {
             let scope = match &table {
                 Some(t) => {
@@ -454,6 +579,7 @@ fn revoke(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let user = p.str_arg("user")?;
     let privileges = privilege_list(p)?;
     let table = p.str_opt("table");
+    let schema = p.str_opt("schema");
     let database = p
         .str_opt("database")
         .or_else(|| session.conns.get(index).map(|c| c.cfg.database.clone()))
@@ -473,6 +599,13 @@ fn revoke(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
                     quote_qualified(None, &database, Dialect::Postgres)
                 ),
             };
+            format!(
+                "REVOKE {privileges} ON {on} FROM {};",
+                quote_ident(&user, dialect)
+            )
+        }
+        DriverKind::SqlServer => {
+            let on = tsql_scope(table.as_deref(), schema.as_deref(), dialect)?;
             format!(
                 "REVOKE {privileges} ON {on} FROM {};",
                 quote_ident(&user, dialect)
@@ -540,5 +673,21 @@ mod tests {
         let p = Params::from_json(json!({"host": "%"})).expect("params");
         assert_eq!(mysql_account(&p, "o'brien"), "'o''brien'@'%'");
         assert_eq!(mysql_account(&Params::none(), "app"), "'app'@'%'");
+    }
+
+    #[test]
+    fn tsql_grants_are_scoped_not_database_wide() {
+        assert_eq!(
+            tsql_scope(Some("dbo.users"), None, Dialect::SqlServer).expect("object scope"),
+            "OBJECT::[dbo].[users]"
+        );
+        assert_eq!(
+            tsql_scope(None, Some("dbo"), Dialect::SqlServer).expect("schema scope"),
+            "SCHEMA::[dbo]"
+        );
+        assert!(
+            tsql_scope(None, None, Dialect::SqlServer).is_err(),
+            "a T-SQL grant with no scope must be refused"
+        );
     }
 }

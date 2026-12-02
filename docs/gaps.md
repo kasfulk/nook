@@ -87,11 +87,21 @@ runs. `monitor.locks` and `monitor.replication` read each server's own views and
 instead of returning an empty table that reads as "nothing is blocked". `monitor.alerts` evaluates
 rules against `monitor.status` metrics and refuses a metric name it does not have.
 
-## 9. More engines
+## 9. ~~More engines~~ — done
 
-SQL Server, Oracle, MongoDB and Redis are in the catalog with no driver. The `Driver` trait is the
-seam: a new module plus introspection queries. (`conn.sqlserver`, `conn.oracle`, `conn.mongodb`,
-`conn.redis`)
+SQL Server, Redis and MongoDB shipped. SQL Server is a fourth full SQL dialect +
+driver (tiberius over TDS, `Dialect::SqlServer`, T-SQL DDL, `GO` batch splitting,
+`SHOWPLAN_ALL` explain, `IDENTITY_INSERT` wrappers on dump and transfer). Redis
+and MongoDB are non-SQL drivers (`Driver::dialect()` is `Option`): connect,
+catalog browse, read-only grid and a command console (RESP lines on Redis, JSON
+run-command documents on MongoDB), monitor + ACL listing on Redis; every
+SQL-shaped surface refuses with a named `Error::Unsupported`. Parity covers
+`conn.sqlserver`, `conn.redis` and `conn.mongodb` (193/225, 85.8%). Live batteries:
+Redis and MongoDB ran locally (`scripts/live-redis.sh`, `scripts/live-mongo.sh`
+against scratch servers); the SQL Server battery has not been run locally — the
+CI `live-engines` job is its first live run, and the env-gated
+`sqlserver_live`/`redis_live`/`mongo_live` suites run there too. Oracle remains catalogued
+but unimplemented.
 
 ## 10. ~~Report designer and BI dashboard~~ — done
 

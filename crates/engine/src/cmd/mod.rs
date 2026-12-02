@@ -326,11 +326,24 @@ pub fn preview_table(
     table: &TableRef,
     limit: usize,
 ) -> Result<ResultSet> {
-    let dialect = session
+    let driver_dialect = session
         .conns
         .get(index)
         .and_then(|c| c.driver.as_ref().map(|d| d.dialect()))
-        .unwrap_or(nook_core::Dialect::Sqlite);
+        .unwrap_or(Some(nook_core::Dialect::Sqlite));
+    let dialect = match driver_dialect {
+        Some(d) => d,
+        None => {
+            return Err(Error::unsupported(format!(
+                "{} does not speak SQL; the grid needs SQL",
+                session
+                    .conns
+                    .get(index)
+                    .map(|c| c.cfg.kind.label())
+                    .unwrap_or("The connection")
+            )))
+        }
+    };
     let limit = limit.clamp(1, 500);
     let sql = page_select(table, dialect, "", "", limit, 0);
     let started = std::time::Instant::now();
@@ -341,11 +354,37 @@ pub fn preview_table(
     Ok(result)
 }
 
+/// The session dialect for `conn`, or a named refusal for non-SQL engines. Every SQL-generating
+/// engine helper routes through this so `dialect()` on a Redis/MongoDB connection says what is
+/// missing instead of panicking or guessing.
+pub fn require_session_dialect(
+    session: &Session,
+    conn: usize,
+    what: &str,
+) -> Result<nook_core::Dialect> {
+    session
+        .conns
+        .get(conn)
+        .and_then(|c| c.driver.as_ref())
+        .and_then(|d| d.dialect())
+        .ok_or_else(|| {
+            Error::unsupported(format!(
+                "{} does not speak SQL; {what} needs SQL",
+                session
+                    .conns
+                    .get(conn)
+                    .map(|c| c.cfg.kind.label())
+                    .unwrap_or("The connection")
+            ))
+        })
+}
+
 pub fn parse_dialect(name: &str) -> Option<nook_core::Dialect> {
     match name {
         "sqlite" => Some(nook_core::Dialect::Sqlite),
         "postgres" | "postgresql" => Some(nook_core::Dialect::Postgres),
         "mysql" | "mariadb" => Some(nook_core::Dialect::MySql),
+        "sqlserver" | "mssql" => Some(nook_core::Dialect::SqlServer),
         _ => None,
     }
 }
@@ -485,11 +524,24 @@ pub fn bind_grid_table(session: &mut Session, tab_index: usize, table: TableRef)
         .and_then(|c| c.catalog.as_ref())
         .and_then(|cat| cat.find_table(table.schema.as_deref(), &table.table))
         .cloned();
-    let dialect = session
+    let dialect = match session
         .conns
         .get(conn_index)
         .and_then(|c| c.driver.as_ref().map(|d| d.dialect()))
-        .unwrap_or(nook_core::Dialect::Sqlite);
+        .unwrap_or(Some(nook_core::Dialect::Sqlite))
+    {
+        Some(d) => d,
+        None => {
+            return Err(Error::unsupported(format!(
+                "{} does not speak SQL; the grid needs SQL",
+                session
+                    .conns
+                    .get(conn_index)
+                    .map(|c| c.cfg.kind.label())
+                    .unwrap_or("The connection")
+            )))
+        }
+    };
     let tab = session
         .tabs
         .get_mut(tab_index)
@@ -560,6 +612,7 @@ pub(crate) fn dialect_name(d: nook_core::Dialect) -> &'static str {
         nook_core::Dialect::Sqlite => "sqlite",
         nook_core::Dialect::Postgres => "postgres",
         nook_core::Dialect::MySql => "mysql",
+        nook_core::Dialect::SqlServer => "sqlserver",
     }
 }
 

@@ -131,19 +131,21 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
         "Connection",
         "conn.mongodb",
         "MongoDB connection",
-        "catalogued, no driver yet",
+        "BSON driver: server_info probe",
     ),
     (
         "Connection",
         "conn.redis",
         "Redis connection",
-        "catalogued, no driver yet",
+        "RESP driver: server_info probe",
     ),
     (
         "Connection",
         "conn.sqlserver",
         "SQL Server connection",
-        "catalogued, no driver yet",
+        "TDS driver: server_info probe",
+
+
     ),
     (
         "Connection",
@@ -197,7 +199,7 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
         "Connection",
         "conn.pubsub",
         "Pub/Sub",
-        "not implemented; needs a Redis or MongoDB driver first",
+        "not implemented; PUBLISH works from the Redis console",
     ),
     (
         "Connection",

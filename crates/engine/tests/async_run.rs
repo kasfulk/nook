@@ -8,11 +8,17 @@ use serde_json::json;
 struct Fixture {
     session: Session,
     conn: String,
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 impl Fixture {
     fn new(tag: &str) -> Fixture {
-        let dir = std::env::temp_dir().join("nook-async");
+        let lock = nook_engine::test_lock();
+        // Unique store per fixture: `Session::new` loads history from the shared config dir, and
+        // `remember` keeps the newest 500 rows. Loading hundreds of older rows (including old
+        // `SELECT 1 AS a` rows) makes a delta assertion depend on what the trim drops — the load
+        // has its own tests (`state_persistence`). Holding `test_lock` serializes fixtures.
+        let dir = std::env::temp_dir().join(format!("nook-async-{}-{tag}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         std::env::set_var("NOOK_CONFIG_DIR", dir.join("config"));
         let path = dir.join(format!("{tag}-{}.db", std::process::id()));
@@ -24,7 +30,11 @@ impl Fixture {
         session.conns.push(Conn::new(cfg));
         let index = session.conn_index(&conn).expect("registered");
         open_now(&mut session, index).expect("sqlite opens");
-        let mut f = Fixture { session, conn };
+        let mut f = Fixture {
+            session,
+            conn,
+            _lock: lock,
+        };
         f.run(
             "sql.run",
             json!({"sql": "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); \
@@ -334,7 +344,8 @@ fn a_slow_postgres_query_is_cancelled_by_sql_cancel() {
         eprintln!("NOOK_PG_URI not set; live cancel not exercised");
         return;
     };
-    let dir = std::env::temp_dir().join("nook-async-pg");
+    let _lock = nook_engine::test_lock();
+    let dir = std::env::temp_dir().join(format!("nook-async-pg-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     std::env::set_var("NOOK_CONFIG_DIR", dir.join("config"));
     let cfg = nook_core::ConnectionConfig::parse(&uri).expect("the URI parses");

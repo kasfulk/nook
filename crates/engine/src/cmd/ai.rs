@@ -34,10 +34,12 @@ fn generate(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
 /// The dialect a prompt is written for: the connection's own, or SQLite when nothing is open, so a
 /// prompt can be drafted before connecting.
 fn connection_dialect(session: &Session, index: usize) -> Dialect {
+    // A non-SQL engine has no SQL prompt flavour yet; the prompt falls back to plain wording
+    // and still carries the catalog. Refusing here would block ai.generate for Redis/MongoDB.
     session
         .conns
         .get(index)
-        .and_then(|conn| conn.driver.as_ref().map(|d| d.dialect()))
+        .and_then(|conn| conn.driver.as_ref().and_then(|d| d.dialect()))
         .unwrap_or(Dialect::Sqlite)
 }
 

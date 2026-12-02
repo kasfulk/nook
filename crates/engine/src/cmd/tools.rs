@@ -135,12 +135,7 @@ fn datagen_cmd(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
         spec.apply_overrides(&overrides)?;
     }
     let generated = datagen::generate(&spec, &table)?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "data generation")?;
     let script = datagen::insert_script(&spec, &table, &generated, dialect)?;
 
     let mut out = json!({
@@ -630,7 +625,7 @@ fn count_rows(
     schema: Option<&str>,
     table: &str,
 ) -> Result<usize> {
-    let dialect = session.driver_for(index)?.dialect();
+    let dialect = crate::cmd::require_session_dialect(session, index, "row counts")?;
     let target = match schema {
         Some(s) => format!(
             "{}.{}",
@@ -680,12 +675,7 @@ fn prepare_import(
     // here would mean no file could ever import more than a screenful, which is the silent
     // truncation this phase removes. The import's own ceiling is explicit and can be raised.
     let max_rows = p.int_opt("max_rows", 5_000_000).clamp(1, 100_000_000) as usize;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "import")?;
 
     let exists = session
         .conns
@@ -1655,12 +1645,7 @@ fn export_query(session: &mut Session, p: &Params) -> Result<serde_json::Value> 
         "sql" => {
             let reference =
                 crate::TableRef::parse(&p.str_opt("table").unwrap_or_else(|| "export".into()));
-            let dialect = session
-                .conns
-                .get(index)
-                .and_then(|c| c.driver.as_ref())
-                .map(|d| d.dialect())
-                .unwrap_or(Dialect::Sqlite);
+            let dialect = crate::cmd::require_session_dialect(session, index, "export")?;
             result.to_sql_inserts(reference.schema.as_deref(), &reference.table, dialect)
         }
         other => {
@@ -1813,6 +1798,7 @@ fn chart(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
         .unwrap_or(ChartKind::Table);
     let title = p.str_opt("title").unwrap_or_default();
     let label = p.str_opt("label");
+    let agg_dialect = crate::cmd::require_session_dialect(session, index, "report aggregation")?;
     let sql = p
         .str_opt("sql")
         .or_else(|| {
@@ -1822,7 +1808,7 @@ fn chart(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
                 .table_of(index, table_ref.schema.as_deref(), &table_ref.table)
                 .ok()?;
             let group = p.str_opt("group")?;
-            let dialect = session.conns.get(index)?.driver.as_ref()?.dialect();
+            let dialect = agg_dialect;
             report::aggregate_sql(
                 &table,
                 &group,
@@ -1867,16 +1853,11 @@ fn chart(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
 
 fn aggregate(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let index = session.resolve_conn(p)?;
+    let dialect = crate::cmd::require_session_dialect(session, index, "report aggregation")?;
     let reference = TableRef::parse(&p.str_arg("table")?);
     let table = session.table_of(index, reference.schema.as_deref(), &reference.table)?;
     let group = p.str_arg("group")?;
     let agg = p.str_opt("agg").unwrap_or_else(|| "count".into());
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .ok_or_else(|| Error::config("the connection is not open"))?;
     let sql = report::aggregate_sql(
         &table,
         &group,
@@ -2168,8 +2149,10 @@ fn run_tile_sql(
     if bindings.is_empty() {
         return run_sql(session, index, sql, None);
     }
-    let style = match session.driver_for(index)?.dialect() {
+    let tile_dialect = crate::cmd::require_session_dialect(session, index, "tile bindings")?;
+    let style = match tile_dialect {
         Dialect::Postgres => crate::sqltext::BindStyle::Dollar,
+        Dialect::SqlServer => crate::sqltext::BindStyle::AtP,
         _ => crate::sqltext::BindStyle::Question,
     };
     let (prepared, slots) = crate::sqltext::bind_placeholders(sql, style);
@@ -2372,12 +2355,7 @@ fn data_profiling(session: &mut Session, p: &Params) -> Result<serde_json::Value
     let reference = p.str_arg("table")?;
     let table_ref = TableRef::parse(&reference);
     let table = session.table_of(index, table_ref.schema.as_deref(), &table_ref.table)?;
-    let dialect = session
-        .conns
-        .get(index)
-        .and_then(|c| c.driver.as_ref())
-        .map(|d| d.dialect())
-        .unwrap_or(nook_core::Dialect::Sqlite);
+    let dialect = crate::cmd::require_session_dialect(session, index, "column selection")?;
     let wanted: Vec<String> = match p.get("columns").and_then(|v| v.as_array()) {
         Some(list) => list
             .iter()

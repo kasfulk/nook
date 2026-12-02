@@ -160,7 +160,9 @@ fn condition(filter: &Filter, dialect: Dialect) -> Result<String> {
             };
             let op = match dialect {
                 Dialect::Postgres => "ILIKE",
-                Dialect::Sqlite | Dialect::MySql => "LIKE",
+                // T-SQL `LIKE` follows the column collation, case-insensitive by default — the
+                // same honest mapping as SQLite and MySQL.
+                Dialect::Sqlite | Dialect::MySql | Dialect::SqlServer => "LIKE",
             };
             format!("{column} {op} {literal}")
         }
@@ -222,6 +224,14 @@ mod tests {
             )
             .expect("it compiles"),
             "\"status\" ILIKE 'live'"
+        );
+        assert_eq!(
+            compile(
+                std::slice::from_ref(&one("status", "ilike", json!("live"))),
+                Dialect::SqlServer
+            )
+            .expect("it compiles"),
+            "[status] LIKE N'live'"
         );
     }
 

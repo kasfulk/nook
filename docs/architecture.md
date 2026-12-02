@@ -7,19 +7,19 @@ How Nook is built today. The conventions for working in the code are in
 
 ## Layers
 
-~44,400 lines of Rust in 7 crates, 2 apps and `xtask` (counted with `wc -l` over every `.rs` under
+~81,052 lines of Rust in 7 crates, 2 apps and `xtask` (counted with `wc -l` over every `.rs` under
 each tree, tests included). `cargo xtask layers` enforces the ordering: a crate may only depend on
 crates below it, and nothing below L5 depends on egui.
 
 | Layer | Crate | Lines | Job |
 |---|---|---|---|
 | L0 | `nook-core` | 1.1k | `Error`/`Result`, `Value` (the one cell type), `ConnectionConfig` with SSH and SSL settings, dialect quoting and literals, `returns_rows` |
-| L1 | `nook-model` | 1.8k | `Catalog`, `Schema`, `Table`, `Column`, `Index`, `ForeignKey`, `DbProcess`, `DbUser`, `ServerInfo`, `ResultSet`; grid edit plans; DDL for all three dialects; structure diff; ER layout |
-| L2 | `nook-ai` | 1.3k | chat client for the 7 providers over two wire formats, endpoint normalisation, API keys, and the `@table` prompt context |
-| L2 | `nook-drivers` | 3.8k | `Driver` trait + `sqlite`, `pg`, `mysql`; statement splitter; data transfer; row-level sync; `.sql` dump; `.xlsx` read (calamine) and write; backup and restore through the vendor tools |
-| L3 | `nook-engine` | 13.2k | `Session` (connections, tabs, grid buffer, history, messages), 154 commands in `cmd/*.rs`, the Navicat feature catalog, parity measurement, jobs and the scheduler, data generation, reports, profiles, the keychain, the app's own SQLite store, the SSH tunnel |
-| L4 | `nook-mcp` | 0.3k | MCP server over stdio: every command is a tool, connections open on demand |
-| L5 | `nook-ui` | 21.3k | egui front end: design tokens, table widget, app shell, sidebar, grid, editor, designer, diagram, charts, monitor, jobs, dialogs, control channel, `--shot` |
+| L1 | `nook-model` | 3.2k | `Catalog`, `Schema`, `Table`, `Column`, `Index`, `ForeignKey`, `DbProcess`, `DbUser`, `ServerInfo`, `ResultSet`; grid edit plans; DDL for the three SQL dialects plus SQL Server; structure diff; ER layout |
+| L2 | `nook-ai` | 1.4k | chat client for the 7 providers over two wire formats, endpoint normalisation, API keys, and the `@table` prompt context |
+| L2 | `nook-drivers` | 10.1k | `Driver` trait + `sqlite`, `pg`, `mysql`, `sqlserver`, `redis`, `mongo`; statement splitting (incl. T-SQL `GO`); data transfer; row-level sync; `.sql` dump; `.xlsx` read (calamine) and write; backup and restore through the vendor tools (`.sql` replay for SQL Server, Redis, MongoDB) |
+| L3 | `nook-engine` | 34.1k | `Session` (connections, tabs, grid buffer, history, messages), 154 commands in `cmd/*.rs`, the Navicat feature catalog, parity measurement, jobs and the scheduler, data generation, reports, profiles, the keychain, the app's own SQLite store, the SSH tunnel |
+| L4 | `nook-mcp` | 0.4k | MCP server over stdio: every command is a tool, connections open on demand |
+| L5 | `nook-ui` | 28.7k | egui front end: design tokens, table widget, app shell, sidebar, grid, editor, designer, diagram, charts, monitor, jobs, dialogs, control channel, `--shot` |
 | apps | `nook`, `nook-cli` | 1.6k | desktop binary and the command line |
 
 ## Data flow
@@ -90,9 +90,10 @@ The front end is one design system, not a set of screens that each look after th
 
 ## Driver model
 
-One trait, `Driver`, with defaults for everything a given engine cannot do — SQLite returns
-`Error::Unsupported` for processes, users and database switching, and the message says so. Three
-implementations:
+One trait, `Driver`, with `dialect() -> Option<Dialect>` — `None` for the two
+non-SQL engines. Every SQL-generating default refuses with `Error::Unsupported`
+when there is no dialect, so Redis and MongoDB can never receive a statement
+written for a SQL engine. Six implementations:
 
 - **SQLite** over `rusqlite` (system libsqlite3). Introspection through `sqlite_master` and the
   `table_info`/`index_list`/`index_info`/`foreign_key_list` pragmas; table rebuilds for DDL that
@@ -104,6 +105,18 @@ implementations:
 - **MySQL/MariaDB** over `mysql`. Result metadata gives names and types, `information_schema` gives the
   catalog, `SHOW CREATE TABLE` gives DDL, and the MySQL-specific boolean and date shapes are mapped in
   one function.
+- **SQL Server** over `tiberius` (TDS) via `asyncrt` — a per-connection current-thread
+  tokio runtime bridging the async client into the sync workspace. `decimal`/`money`
+  decode as exact text, `bit` as `Bool`, batches split on T-SQL `GO`, `EXPLAIN` uses
+  `SET SHOWPLAN_ALL` (no `analyze`), identity columns take `IDENTITY_INSERT` wrappers on
+  dump and transfer.
+- **Redis** (sync blocking client). The console runs one RESP command line per
+  submission; `run_script` splits on newlines. The catalog is a single `keys` table
+  over `db{n}`; grid pages walk `SCAN` from cursor 0 each time. Read-only profiles
+  allowlist read verbs only.
+- **MongoDB** (official driver, tokio via `asyncrt`). The console runs one JSON
+  run-command document per submission; catalog columns are sampled from 20
+  documents per collection. Read-only profiles allowlist read commands only.
 
 ## AI
 
@@ -146,11 +159,11 @@ process table. This is the pre-existing path for SSH and database passwords too,
 
 ## Testing
 
-- 433 `#[test]` functions across the workspace, 113 of them in the UI crate: quoting and literals,
-  catalog types, DDL per dialect, structure diff, ER layout, statement splitting, edit planning, data
-  generation determinism, report shaping, schedules, profiles, MCP JSON-RPC, the AI wire formats and
-  prompt building, and every command against junk parameters
-  (`commands_run_with_junk_parameters_never_panic`).
+- 806 `#[test]` functions across the workspace (measured with `grep -rn '#[test]' crates apps xtask --include='*.rs' | wc -l`), 113 of them in the UI crate: quoting and literals,
+  catalog types, DDL per dialect (incl. T-SQL), structure diff, ER layout, statement splitting
+  (incl. `GO`), edit planning, data generation determinism, report shaping, schedules, profiles,
+  MCP JSON-RPC, the AI wire formats and prompt building, and every command against junk
+  parameters (`commands_run_with_junk_parameters_never_panic`).
 - Live checks that need a server are run with the CLI rather than in the unit suite, because they
   mutate databases:
   - PostgreSQL 17: `nook-cli tables|sql|describe|ddl|monitor|users`, transfer SQLite → PostgreSQL,
@@ -159,6 +172,11 @@ process table. This is the pre-existing path for SSH and database passwords too,
   - MySQL/MariaDB: the same battery, run against a portable `mysql-8.4.3` tarball on port 3307
     (the Homebrew `mysqld` is ICU-broken and was left alone): live-check, transfer SQLite → MySQL,
     `sync-data` dry run and apply, `diff-structure`.
+  - SQL Server, Redis, MongoDB: the `live-engines` CI job runs the env-gated
+    `sqlserver_live`, `redis_live` and `mongo_live` test suites plus `live-check.sh`
+    against containerised servers. SQL Server has not been run locally (no server on
+    the dev machine) — the CI job is its first live run. Redis and MongoDB batteries
+    also exist as `scripts/live-redis.sh` and `scripts/live-mongo.sh`.
 - `cargo xtask ci` runs fmt, clippy with warnings denied, the workspace tests, the layering check and
   the parity freshness check.
 - UI verification: `cargo run -p nook -- --shot /tmp/shot.png` renders a frame and writes a PNG.
@@ -300,6 +318,27 @@ process table. This is the pre-existing path for SSH and database passwords too,
 - **Client-side literals for edits and transfers.** One function (`sql_literal`) escapes values for the
   grid, the import wizard, the transfer, the sync and the dump, which is why they share one code path.
   Parameterised execution is the upgrade path for very large or binary-heavy loads.
+- **Per-connection current-thread tokio runtime for the async drivers.** The whole
+  workspace is sync and `Driver` methods are `&mut self`, so one operation is in
+  flight per connection: `asyncrt` owns a `Builder::new_current_thread()` runtime
+  and `block_on` is only ever called from sync context.
+- **SQL Server decimal-as-text.** `decimal` and `money` decode to `Value::Text`
+  with the exact server string, the same choice Postgres makes for `numeric`,
+  because `Value` has no Decimal variant.
+- **SHOWPLAN_ALL without EXPLAIN ANALYZE.** `explain` runs under `SET SHOWPLAN_ALL`
+  on one connection; `analyze` refuses with a named error.
+- **IDENTITY_INSERT wrappers on dump and transfer.** Tables with identity columns
+  get `SET IDENTITY_INSERT [t] ON … OFF` around their INSERT page in both
+  `backup::dump_script` and `transfer::transfer`.
+- **Redis SCAN cursor paging is O(offset).** Each fetch walks from cursor 0;
+  ordering and filtering are the server's, not the grid's.
+- **Mongo sampled columns.** Collection columns are the union of top-level keys
+  over 20 sampled documents; rows map by column name, missing keys read as NULL.
+- **Two console formats.** Redis runs RESP command lines (newline-split for
+  scripts); MongoDB runs JSON run-command documents (JSON array for scripts).
+  Read-only profiles allowlist read verbs/commands only on both.
+- **Generated DDL for SQL Server.** T-SQL has no `SHOW CREATE`, so `table_ddl`
+  builds from the catalog through `nook_model::ddl`, the same ceiling as Postgres.
 - **Generated DDL for PostgreSQL.** Postgres has no `SHOW CREATE TABLE`, so `schema.ddl` builds the
   statement from the catalog: indexes and foreign keys included, formatting not identical to
   `pg_dump`. MySQL and SQLite ask the server.

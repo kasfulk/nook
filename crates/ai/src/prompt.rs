@@ -120,6 +120,7 @@ pub fn system_prompt(dialect: Dialect, contexts: &[String]) -> String {
         Dialect::Sqlite => "SQLite",
         Dialect::Postgres => "PostgreSQL",
         Dialect::MySql => "MySQL",
+        Dialect::SqlServer => "SQL Server (T-SQL)",
     };
     let mut prompt = String::new();
     prompt.push_str(&format!(
