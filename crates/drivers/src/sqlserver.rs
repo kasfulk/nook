@@ -1361,7 +1361,7 @@ fn build_catalog(driver: &mut Sqlserver) -> Result<Catalog> {
 
     let sequence_rows = driver.string_rows(
         "SELECT SCHEMA_NAME(schema_id), name, start_value, increment, minimum_value, maximum_value, \
-         CONVERT(nvarchar(max), is_cycle_enabled) \
+         CONVERT(nvarchar(max), is_cycling) \
          FROM sys.sequences ORDER BY SCHEMA_NAME(schema_id), name",
     )?;
     for r in &sequence_rows {
