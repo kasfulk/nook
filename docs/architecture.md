@@ -7,7 +7,7 @@ How Nook is built today. The conventions for working in the code are in
 
 ## Layers
 
-~81,052 lines of Rust in 7 crates, 2 apps and `xtask` (counted with `wc -l` over every `.rs` under
+~81,167 lines of Rust in 7 crates, 2 apps and `xtask` (counted with `wc -l` over every `.rs` under
 each tree, tests included). `cargo xtask layers` enforces the ordering: a crate may only depend on
 crates below it, and nothing below L5 depends on egui.
 
