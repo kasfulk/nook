@@ -1018,9 +1018,12 @@ fn is_system_schema(name: &str) -> bool {
     matches!(name, "sys" | "INFORMATION_SCHEMA" | "guest") || name.starts_with("db_")
 }
 
+/// One `SET SHOWPLAN_ALL` row: (NodeId, Parent, operation, total subtree cost, estimated rows).
+type ShowplanRow = (i64, i64, String, f64, f64);
+
 /// Read a `SET SHOWPLAN_ALL` result by column name. The view's column order is its own (a server
 /// version may append fields), and position-based parsing would silently read different values.
-fn showplan_rows(rs: &ResultSet) -> Result<Vec<(i64, i64, String, f64, f64)>> {
+fn showplan_rows(rs: &ResultSet) -> Result<Vec<ShowplanRow>> {
     // A statement the server gives no plan rows for answers with no result set at all; that is an
     // empty plan, not a shape mismatch.
     if rs.columns.is_empty() {
@@ -1054,7 +1057,7 @@ fn showplan_rows(rs: &ResultSet) -> Result<Vec<(i64, i64, String, f64, f64)>> {
     Ok(out)
 }
 
-fn from_showplan(rows: Vec<(i64, i64, String, f64, f64)>) -> Plan {
+fn from_showplan(rows: Vec<ShowplanRow>) -> Plan {
     let mut nodes: Vec<PlanNode> = rows
         .iter()
         .enumerate()
