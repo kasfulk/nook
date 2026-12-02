@@ -837,7 +837,7 @@ impl Driver for Sqlserver {
 
     fn processes(&mut self) -> Result<Vec<DbProcess>> {
         let rows = self.string_rows(
-            "SELECT r.session_id, ISNULL(s.login_name, ''), ISNULL(r.database_name, ''), \
+            "SELECT r.session_id, ISNULL(s.login_name, ''), ISNULL(DB_NAME(r.database_id), ''), \
              ISNULL(s.host_name, ''), r.status, r.command, ISNULL(r.wait_type, ''), r.cpu_time, \
              r.wait_time, ISNULL(r.blocking_session_id, 0) \
              FROM sys.dm_exec_requests r \
@@ -887,7 +887,7 @@ impl Driver for Sqlserver {
             UNION ALL SELECT 'instance', @@SERVERNAME \
              UNION ALL SELECT 'sessions', CONVERT(nvarchar(max), COUNT_BIG(*)) \
                FROM sys.dm_exec_sessions \
-             UNION ALL SELECT 'memory_mb', CONVERT(nvarchar(max), SUM(size) * 8 / 1024) \
+             UNION ALL SELECT 'memory_mb', CONVERT(nvarchar(max), SUM(pages_kb) / 1024) \
                FROM sys.dm_os_memory_clerks",
         )?;
         Ok(rows
