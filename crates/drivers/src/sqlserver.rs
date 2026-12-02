@@ -1181,7 +1181,21 @@ fn build_catalog(driver: &mut Sqlserver) -> Result<Catalog> {
     }
 
     let columns = driver.string_rows(
-        "SELECT s.name, t.name, c.name, c.column_id, c.is_nullable, TYPE_NAME(c.user_type_id), \
+        "SELECT s.name, t.name, c.name, c.column_id, c.is_nullable, \
+         CASE \
+           WHEN TYPE_NAME(c.user_type_id) IN ('char', 'varchar', 'binary', 'varbinary') \
+             THEN TYPE_NAME(c.user_type_id) + '(' + CASE WHEN c.max_length = -1 \
+               THEN 'max' ELSE CONVERT(varchar(10), c.max_length) END + ')' \
+           WHEN TYPE_NAME(c.user_type_id) IN ('nchar', 'nvarchar') \
+             THEN TYPE_NAME(c.user_type_id) + '(' + CASE WHEN c.max_length = -1 \
+               THEN 'max' ELSE CONVERT(varchar(10), c.max_length / 2) END + ')' \
+           WHEN TYPE_NAME(c.user_type_id) IN ('decimal', 'numeric') \
+             THEN TYPE_NAME(c.user_type_id) + '(' + CONVERT(varchar(10), c.precision) \
+               + ',' + CONVERT(varchar(10), c.scale) + ')' \
+           WHEN TYPE_NAME(c.user_type_id) IN ('datetime2', 'datetimeoffset', 'time') \
+             THEN TYPE_NAME(c.user_type_id) + '(' + CONVERT(varchar(10), c.scale) + ')' \
+           ELSE TYPE_NAME(c.user_type_id) \
+         END, \
          c.max_length, c.precision, c.scale, c.is_identity, c.is_computed, \
          CONVERT(nvarchar(max), dc.definition) \
          FROM sys.columns c JOIN sys.tables t ON t.object_id = c.object_id \
