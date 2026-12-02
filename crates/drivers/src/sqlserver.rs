@@ -350,10 +350,7 @@ impl Sqlserver {
         let batches = self.batches(sql)?;
         Ok(batches
             .into_iter()
-            .flat_map(|(_, _, rows)| {
-                rows.into_iter()
-                    .map(|r| r.iter().map(cell_text).collect())
-            })
+            .flat_map(|(_, _, rows)| rows.into_iter().map(|r| r.iter().map(cell_text).collect()))
             .collect())
     }
 
