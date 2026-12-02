@@ -899,10 +899,12 @@ impl Driver for Sqlserver {
 
     fn users(&mut self) -> Result<Vec<DbUser>> {
         let rows = self.string_rows(
-            "SELECT name, CONVERT(nvarchar(max), type_desc), CONVERT(nvarchar(max), is_disabled) \
-             FROM sys.database_principals \
-             WHERE type IN ('S', 'U', 'G', 'A') AND name NOT IN ('dbo', 'sys', 'guest', \
-             'INFORMATION_SCHEMA') ORDER BY name",
+            "SELECT dp.name, CONVERT(nvarchar(max), dp.type_desc), \
+             CONVERT(nvarchar(max), ISNULL(sp.is_disabled, 0)) \
+             FROM sys.database_principals dp \
+             LEFT JOIN sys.server_principals sp ON sp.sid = dp.sid \
+             WHERE dp.type IN ('S', 'U', 'G', 'A') AND dp.name NOT IN ('dbo', 'sys', 'guest', \
+             'INFORMATION_SCHEMA') ORDER BY dp.name",
         )?;
         Ok(rows
             .into_iter()
