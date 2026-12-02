@@ -671,7 +671,7 @@ fn dump(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let schema_only = p.bool_opt("schema_only", false);
     let cfg = session.conns[index].cfg.clone();
 
-    if kind == DriverKind::Sqlite {
+    if matches!(kind, DriverKind::Sqlite | DriverKind::SqlServer) {
         let catalog = session.catalog_of(index)?.clone();
         let mut log = Vec::new();
         // Not `settings.max_rows`: that is the grid's display cap. A backup that silently stopped
@@ -772,7 +772,7 @@ fn restore(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
         )));
     }
     let cfg = session.conns[index].cfg.clone();
-    if kind == DriverKind::Sqlite {
+    if matches!(kind, DriverKind::Sqlite | DriverKind::SqlServer) {
         let script = std::fs::read_to_string(&path)
             .map_err(|e| Error::io(format!("read {}: {e}", path.display())))?;
         let statements = nook_drivers::split_script(&script);

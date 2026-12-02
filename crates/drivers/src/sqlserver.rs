@@ -352,7 +352,7 @@ impl Sqlserver {
             .into_iter()
             .flat_map(|(_, _, rows)| {
                 rows.into_iter()
-                    .map(|r| r.iter().map(Value::as_text).collect())
+                    .map(|r| r.iter().map(cell_text).collect())
             })
             .collect())
     }
@@ -1392,6 +1392,21 @@ fn build_catalog(driver: &mut Sqlserver) -> Result<Catalog> {
 
 // ---- tests ------------------------------------------------------------------
 
+/// Catalog parsing compares flags against T-SQL's `"1"`/`"0"`, and `Value::Bool` renders as
+/// `"true"`/`"false"`. Rendering bits the SQL way keeps every `is_*` column comparable.
+fn cell_text(value: &Value) -> String {
+    match value {
+        Value::Bool(b) => {
+            if *b {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            }
+        }
+        other => other.as_text(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1425,6 +1440,14 @@ mod tests {
         assert_eq!(numeric_text(&neg), "-0.5");
         let zero = Numeric::new_with_scale(0, 3);
         assert_eq!(numeric_text(&zero), "0.000");
+    }
+
+    #[test]
+    fn bits_render_as_tsql_flags() {
+        assert_eq!(cell_text(&Value::Bool(true)), "1");
+        assert_eq!(cell_text(&Value::Bool(false)), "0");
+        assert_eq!(cell_text(&Value::Null), "");
+        assert_eq!(cell_text(&Value::text("x")), "x");
     }
 
     #[test]

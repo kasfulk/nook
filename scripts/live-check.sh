@@ -32,7 +32,7 @@ $CLI users "$CONN" | head -10
 
 echo "== grid edits on a scratch table =="
 SCRATCH="nook_live_check_$$"
-$CLI sql "$CONN" "create table $SCRATCH (id integer primary key, note text)" >/dev/null
+$CLI sql "$CONN" "create table $SCRATCH (id integer primary key, note varchar(64))" >/dev/null
 $CLI sql "$CONN" "insert into $SCRATCH values (1, 'one'), (2, 'two')" >/dev/null
 $CLI sql "$CONN" "update $SCRATCH set note = 'edited' where id = 1" | tail -1
 $CLI sql "$CONN" "select * from $SCRATCH order by id" | head -6
@@ -43,6 +43,7 @@ OUT="$(mktemp -d)/check-$$.sql"
 $CLI dump "$CONN" --out "$OUT" --tables "$SCRATCH" || true
 if [ -s "$OUT" ]; then
   echo "backup: $(wc -c < "$OUT") bytes"
+  $CLI sql "$CONN" "drop table $SCRATCH" >/dev/null
   $CLI restore "$CONN" --file "$OUT" | head -3 || true
 fi
 
