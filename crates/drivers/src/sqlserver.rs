@@ -1099,7 +1099,7 @@ fn build_catalog(driver: &mut Sqlserver) -> Result<Catalog> {
 
     let tables = driver.string_rows(
         "SELECT s.name, t.name, CASE WHEN t.type = 'V' THEN 'VIEW' ELSE 'BASE TABLE' END, \
-         t.create_date, p.rows, t.max_column_id_used \
+         t.create_date, p.row_count, t.max_column_id_used \
          FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id \
          LEFT JOIN sys.dm_db_partition_stats p ON p.object_id = t.object_id AND p.index_id IN (0, 1) \
          WHERE t.is_ms_shipped = 0 AND s.name NOT IN ('sys', 'INFORMATION_SCHEMA') \

@@ -54,7 +54,7 @@ fn sqlserver_prepared_binds_and_decodes_typed_columns() {
         .run(
             "sql.run",
             json!({
-                "sql": "SELECT email, price, at, n FROM dbo.nook_probe WHERE email = @email",
+                "sql": "SELECT email, price, at, n FROM dbo.nook_probe WHERE email = :email",
                 "params": {"email": "a@b.c"},
             }),
         )
@@ -162,7 +162,10 @@ fn sqlserver_explain_plan_tree() {
         return;
     };
     let out = session
-        .run("plan.explain", json!({"sql": "SELECT @@VERSION"}))
+        .run(
+            "sql.explainVisual",
+            json!({"sql": "SELECT @@VERSION", "analyze": false}),
+        )
         .unwrap_or_else(|e| panic!("explain should succeed: {e:?}"));
     println!("OUT {}", serde_json::to_string_pretty(&out).unwrap());
     assert!(out.is_object(), "plan returns an object");
@@ -249,13 +252,15 @@ fn sqlserver_privileges_roundtrip() {
         "membership is listed: {listed}"
     );
 
-    // A DENY overrides a grant, but it is not a granted privilege: the audit must not list it.
+    // A DENY on the same (grantee, object, privilege) replaces the grant's row — its state flips
+    // from G to D — so deny a privilege that was not granted, keeping the direct SELECT grant in
+    // place. The audit must not list the DENY as a grant.
     session
         .run(
             "sql.run",
-            json!({"sql": "DENY SELECT ON OBJECT::dbo.nook_priv TO [nook_priv_probe]"}),
+            json!({"sql": "DENY UPDATE ON OBJECT::dbo.nook_priv TO [nook_priv_probe]"}),
         )
-        .expect("deny select");
+        .expect("deny update");
     let audit = session
         .run("priv.audit", json!({"schema": "dbo"}))
         .expect("audit dbo");
@@ -272,6 +277,12 @@ fn sqlserver_privileges_roundtrip() {
     assert_eq!(
         direct, 1,
         "one direct grant, and the DENY is not counted as another: {audit}"
+    );
+    assert!(
+        rows.iter().all(|r| !(r["object"] == "nook_priv"
+            && r["principal"] == user
+            && r["privilege"] == "UPDATE")),
+        "the DENY is not listed as a grant: {audit}"
     );
     assert!(
         rows.iter().any(|r| {
