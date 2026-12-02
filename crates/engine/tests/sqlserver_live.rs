@@ -186,7 +186,7 @@ fn sqlserver_privileges_roundtrip() {
     let _ = session.run(
         "sql.run",
         json!({"sql": "IF DATABASE_PRINCIPAL_ID('nook_priv_role') IS NOT NULL DROP ROLE [nook_priv_role]; \
-                       DROP USER IF EXISTS [nook_priv_probe]; DROP LOGIN IF EXISTS [nook_priv_probe]"}),
+                       DROP USER IF EXISTS [nook_priv_probe]; IF SUSER_ID('nook_priv_probe') IS NOT NULL DROP LOGIN [nook_priv_probe]"}),
     );
     session
         .run(
@@ -312,7 +312,7 @@ fn sqlserver_privileges_roundtrip() {
     session
         .run(
             "sql.run",
-            json!({"sql": "DROP LOGIN IF EXISTS [nook_priv_probe]"}),
+            json!({"sql": "IF SUSER_ID('nook_priv_probe') IS NOT NULL DROP LOGIN [nook_priv_probe]"}),
         )
         .expect("drop login");
 }

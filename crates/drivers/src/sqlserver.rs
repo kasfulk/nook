@@ -931,12 +931,16 @@ impl Driver for Sqlserver {
     }
 
     fn explain(&mut self, sql: &str) -> Result<ResultSet> {
-        // `SET SHOWPLAN_ALL ON` returns the plan and does not run the statement; the pair brackets
-        // the batch on one session, which is why this goes through `run_script` shape.
-        self.run_script(
-            &format!("SET SHOWPLAN_ALL ON\n{sql}\nSET SHOWPLAN_ALL OFF"),
-            1000,
-        )
+        // `SET SHOWPLAN_ALL` must be the only statement in its batch, so each step is its own
+        // call: turn it on, let the statement return its estimated plan instead of executing, and
+        // switch it off even when the statement fails — a session left in plan mode would answer
+        // every later statement with a plan instead of running it.
+        self.run("SET SHOWPLAN_ALL ON", 0)?;
+        let planned = self.run(sql, 1000);
+        let off = self.run("SET SHOWPLAN_ALL OFF", 0);
+        let rs = planned?;
+        off?;
+        Ok(rs)
     }
 
     fn explain_plan(&mut self, sql: &str, analyze: bool) -> Result<Plan> {
@@ -947,21 +951,7 @@ impl Driver for Sqlserver {
             ));
         }
         let rs = self.explain(sql)?;
-        let rows: Vec<(i64, i64, String, f64, f64)> = rs
-            .rows
-            .iter()
-            .filter(|r| r.len() >= 5)
-            .map(|r| {
-                (
-                    r[0].as_i64().unwrap_or(0),
-                    r[1].as_i64().unwrap_or(0),
-                    r[2].as_text() + " " + &r[3].as_text(),
-                    r[3].as_f64().unwrap_or(0.0),
-                    r[4].as_f64().unwrap_or(0.0),
-                )
-            })
-            .collect();
-        Ok(from_showplan(rows))
+        Ok(from_showplan(showplan_rows(&rs)?))
     }
 
     fn begin(&mut self) -> Result<()> {
@@ -1026,6 +1016,42 @@ fn visible_databases(all: &[String], current: &str) -> Vec<String> {
 
 fn is_system_schema(name: &str) -> bool {
     matches!(name, "sys" | "INFORMATION_SCHEMA" | "guest") || name.starts_with("db_")
+}
+
+/// Read a `SET SHOWPLAN_ALL` result by column name. The view's column order is its own (a server
+/// version may append fields), and position-based parsing would silently read different values.
+fn showplan_rows(rs: &ResultSet) -> Result<Vec<(i64, i64, String, f64, f64)>> {
+    // A statement the server gives no plan rows for answers with no result set at all; that is an
+    // empty plan, not a shape mismatch.
+    if rs.columns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let col = |name: &str| {
+        rs.columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(name))
+            .ok_or_else(|| Error::query(format!("SHOWPLAN_ALL has no '{name}' column")))
+    };
+    let node = col("NodeId")?;
+    let parent = col("Parent")?;
+    let physical = col("PhysicalOp")?;
+    let logical = col("LogicalOp")?;
+    let cost = col("TotalSubtreeCost")?;
+    let est = col("EstimateRows")?;
+    let mut out = Vec::new();
+    for row in &rs.rows {
+        let Some(id) = row.get(node).and_then(Value::as_i64) else {
+            continue;
+        };
+        let parent = row.get(parent).and_then(Value::as_i64).unwrap_or(0);
+        let physical = row.get(physical).map(|v| v.as_text()).unwrap_or_default();
+        let logical = row.get(logical).map(|v| v.as_text()).unwrap_or_default();
+        let label = format!("{physical} {logical}").trim().to_string();
+        let cost = row.get(cost).and_then(Value::as_f64).unwrap_or(0.0);
+        let est = row.get(est).and_then(Value::as_f64).unwrap_or(0.0);
+        out.push((id, parent, label, cost, est));
+    }
+    Ok(out)
 }
 
 fn from_showplan(rows: Vec<(i64, i64, String, f64, f64)>) -> Plan {
@@ -1281,9 +1307,10 @@ fn build_catalog(driver: &mut Sqlserver) -> Result<Catalog> {
     }
 
     let trigger_rows = driver.string_rows(
-        "SELECT s.name, tr.name, t.name, tr.is_disabled, CONVERT(nvarchar(max), tr.definition) \
+        "SELECT s.name, tr.name, t.name, tr.is_disabled, CONVERT(nvarchar(max), m.definition) \
          FROM sys.triggers tr JOIN sys.tables t ON t.object_id = tr.parent_id \
          JOIN sys.schemas s ON s.schema_id = t.schema_id \
+         LEFT JOIN sys.sql_modules m ON m.object_id = tr.object_id \
          WHERE s.name NOT IN ('sys', 'INFORMATION_SCHEMA') \
          ORDER BY s.name, tr.name",
     )?;
@@ -1306,11 +1333,11 @@ fn build_catalog(driver: &mut Sqlserver) -> Result<Catalog> {
     }
 
     let routine_rows = driver.string_rows(
-        "SELECT s.name, m.name, m.type_desc, CONVERT(nvarchar(max), m.definition) \
+        "SELECT s.name, o.name, o.type_desc, CONVERT(nvarchar(max), m.definition) \
          FROM sys.sql_modules m JOIN sys.objects o ON o.object_id = m.object_id \
          JOIN sys.schemas s ON s.schema_id = o.schema_id \
          WHERE s.name NOT IN ('sys', 'INFORMATION_SCHEMA') \
-         ORDER BY s.name, m.name",
+         ORDER BY s.name, o.name",
     )?;
     for r in &routine_rows {
         if r.len() < 4 {
@@ -1405,6 +1432,44 @@ mod tests {
         assert_eq!(plan.root, 0);
         assert_eq!(plan.nodes[0].children, vec![1]);
         assert_eq!(plan.nodes[0].rows, 42.0);
+    }
+
+    #[test]
+    fn showplan_rows_are_read_by_column_name() {
+        let rs = ResultSet {
+            columns: vec![
+                "StmtText".into(),
+                "NodeId".into(),
+                "Parent".into(),
+                "PhysicalOp".into(),
+                "LogicalOp".into(),
+                "TotalSubtreeCost".into(),
+                "EstimateRows".into(),
+            ],
+            rows: vec![
+                vec![
+                    Value::Text("SELECT 1".into()),
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                    Value::Null,
+                ],
+                vec![
+                    Value::Text(String::new()),
+                    Value::Int(1),
+                    Value::Null,
+                    Value::Text("Constant Scan".into()),
+                    Value::Text(String::new()),
+                    Value::Float(0.5),
+                    Value::Float(1.0),
+                ],
+            ],
+            ..Default::default()
+        };
+        let rows = showplan_rows(&rs).expect("columns present");
+        assert_eq!(rows, vec![(1, 0, "Constant Scan".into(), 0.5, 1.0)]);
     }
 
     #[test]
