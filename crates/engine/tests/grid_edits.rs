@@ -353,3 +353,74 @@ fn an_edit_applied_after_a_sort_lands_on_the_record_it_was_made_on() {
         "the edit belongs to the row it was made on, wherever the page put it"
     );
 }
+
+/// Hostile text and blobs must survive a grid edit's re-plan-and-apply unchanged. The literal
+/// planner writes the correct SQL for these values, but the preview text is not what should run:
+/// the server must receive the bytes beside the statement.
+#[test]
+fn grid_apply_round_trips_hostile_text_and_a_blob_bit_for_bit() {
+    let mut f = Fixture::new("hostile-values");
+    f.run(
+        "schema.createTable",
+        json!({"table": "hostile", "columns": [
+            {"name": "id", "type": "INTEGER", "primary_key": true},
+            {"name": "txt", "type": "TEXT"},
+            {"name": "raw", "type": "BLOB"},
+        ]}),
+    );
+    f.run(
+        "sql.run",
+        json!({"sql": "INSERT INTO hostile (id, txt, raw) VALUES (1, 'seed', X'00')"}),
+    );
+    f.run("grid.open", json!({"table": "hostile"}));
+
+    f.run(
+        "grid.editCell",
+        json!({"row": 0, "column": "txt", "value": "it's"}),
+    );
+    assert_eq!(
+        f.run("grid.pending", json!({}))["pending"][0]["sql"],
+        json!("UPDATE \"hostile\" SET \"txt\" = 'it''s' WHERE \"id\" = 1;")
+    );
+    f.run("grid.apply", json!({}));
+    let row = f.run(
+        "sql.run",
+        json!({"sql": "SELECT txt, hex(raw) AS h FROM hostile WHERE id = 1"}),
+    );
+    assert_eq!(row["data"][0][0], json!("it's"));
+
+    f.run(
+        "grid.editCell",
+        json!({"row": 0, "column": "txt", "value": "back\\slash"}),
+    );
+    f.run("grid.apply", json!({}));
+    let row = f.run(
+        "sql.run",
+        json!({"sql": "SELECT txt FROM hostile WHERE id = 1"}),
+    );
+    assert_eq!(row["data"][0][0], json!("back\\slash"));
+
+    for text in ["", "a\u{0}b", "🙂"] {
+        f.run(
+            "grid.editCell",
+            json!({"row": 0, "column": "txt", "value": text}),
+        );
+        f.run("grid.apply", json!({}));
+        let row = f.run(
+            "sql.run",
+            json!({"sql": "SELECT txt FROM hostile WHERE id = 1"}),
+        );
+        assert_eq!(row["data"][0][0], json!(text), "text {text:?}");
+    }
+
+    f.run(
+        "grid.blobEditor",
+        json!({"row": 0, "column": "raw", "hex": "0027ff"}),
+    );
+    f.run("grid.apply", json!({}));
+    let row = f.run(
+        "sql.run",
+        json!({"sql": "SELECT hex(raw) AS h FROM hostile WHERE id = 1"}),
+    );
+    assert_eq!(row["data"][0][0], json!("0027FF"));
+}

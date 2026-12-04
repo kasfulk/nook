@@ -360,34 +360,32 @@ fn sync_data_delete(session: &mut Session, p: &Params) -> Result<serde_json::Val
     let mut applied = 0usize;
     if !dry_run {
         let dialect = crate::cmd::require_session_dialect(session, to, "sync")?;
-        let statements: Vec<String> = deletes
+        let statements: Vec<nook_model::Bound> = deletes
             .iter()
             .map(|(table, key)| {
-                let where_clause = key
-                    .iter()
-                    .map(|(c, v)| {
-                        if v.is_null() {
-                            format!("{} IS NULL", nook_core::quote_ident(c, dialect))
-                        } else {
-                            format!(
-                                "{} = {}",
-                                nook_core::quote_ident(c, dialect),
-                                nook_core::sql_literal(v, dialect)
-                            )
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" AND ");
-                format!(
-                    "DELETE FROM {} WHERE {where_clause};",
-                    nook_core::quote_qualified(dst_schema.as_deref(), table, dialect)
-                )
+                // `plan_bound` builds the same `IS NULL` / `= ?` clauses the literal builder
+                // would, so a NULL key still matches without a bound value.
+                let edit = nook_model::RowEdit {
+                    kind: nook_model::EditKind::DeleteRow,
+                    row_index: 0,
+                    schema: dst_schema.clone(),
+                    table: table.clone(),
+                    pk: key.clone(),
+                    changes: Vec::new(),
+                };
+                nook_model::plan_bound(std::slice::from_ref(&edit), dialect)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| Error::internal("a planned delete produced no statement"))
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let driver = session.driver_for(to)?;
         driver.begin()?;
         for stmt in &statements {
-            if let Err(e) = session.driver_for(to)?.run(stmt, 0) {
+            if let Err(e) = session
+                .driver_for(to)?
+                .run_prepared(&stmt.sql, &stmt.values, 0)
+            {
                 let _ = session.driver_for(to).and_then(|d| d.rollback());
                 return Err(e);
             }

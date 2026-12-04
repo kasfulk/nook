@@ -6,7 +6,7 @@ use nook_core::{Error, Result, Value};
 use nook_model::{plan_edits, EditKind, RowEdit};
 use serde_json::json;
 
-use crate::cmd::{bind_grid_table, load_grid, pk_values, run_sql, sync_grid_table};
+use crate::cmd::{bind_grid_table, load_grid, pk_values, sync_grid_table};
 use crate::{CommandSpec, Level, Params, Session, TabKind, TableRef};
 
 pub fn commands() -> Vec<CommandSpec> {
@@ -626,11 +626,14 @@ struct EditRequest<'a> {
     key: Option<&'a [Value]>,
 }
 
-fn plan_edit(
+/// Build the `RowEdit` one request means, against the table and page as they are now. Both the
+/// literal preview and the bound statement go through here so they cannot disagree about the row,
+/// the key or the columns they write.
+fn row_edit_for(
     session: &Session,
     tab_index: usize,
     request: &EditRequest<'_>,
-) -> Result<(String, Vec<Value>)> {
+) -> Result<(RowEdit, nook_core::Dialect, Vec<Value>)> {
     let EditRequest {
         kind,
         row,
@@ -693,11 +696,24 @@ fn plan_edit(
         pk: pk.clone(),
         changes,
     };
+    Ok((
+        edit,
+        dialect,
+        pk.into_iter().map(|(_, value)| value).collect(),
+    ))
+}
+
+fn plan_edit(
+    session: &Session,
+    tab_index: usize,
+    request: &EditRequest<'_>,
+) -> Result<(String, Vec<Value>)> {
+    let (edit, dialect, key) = row_edit_for(session, tab_index, request)?;
     let sql = plan_edits(std::slice::from_ref(&edit), dialect)?
         .first()
         .cloned()
         .unwrap_or_default();
-    Ok((sql, pk.into_iter().map(|(_, value)| value).collect()))
+    Ok((sql, key))
 }
 
 /// A value that satisfies a NOT NULL column the server would otherwise reject.
@@ -1150,25 +1166,30 @@ fn apply(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     // edit was made cannot move the statement onto another record.
     sync_grid_table(session, index)?;
     let pending = session.tabs[index].grid.pending.clone();
-    let mut statements: Vec<String> = Vec::with_capacity(pending.len());
+    let mut statements: Vec<(String, nook_model::Bound)> = Vec::with_capacity(pending.len());
     for edit in &pending {
         let column = (!edit.column.is_empty()).then_some(edit.column.as_str());
-        let (sql, _) = plan_edit(
-            session,
-            index,
-            &EditRequest {
-                kind: edit.kind,
-                row: edit.row,
-                column,
-                value: Some(&edit.value),
-                insert: &edit.insert,
-                key: Some(&edit.key),
-            },
-        )?;
+        let request = EditRequest {
+            kind: edit.kind,
+            row: edit.row,
+            column,
+            value: Some(&edit.value),
+            insert: &edit.insert,
+            key: Some(&edit.key),
+        };
+        let (row_edit, dialect, _) = row_edit_for(session, index, &request)?;
+        let sql = plan_edits(std::slice::from_ref(&row_edit), dialect)?
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        let bound = nook_model::plan_bound(std::slice::from_ref(&row_edit), dialect)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::internal("a planned edit produced no statement"))?;
         if let Some(slot) = session.tabs[index].grid.pending.get_mut(statements.len()) {
             slot.sql = sql.clone();
         }
-        statements.push(sql);
+        statements.push((sql, bound));
     }
     let conn = session.tabs[index]
         .conn
@@ -1181,7 +1202,7 @@ fn apply(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
         session.driver_for(conn)?.begin()?;
     }
     let mut applied = 0usize;
-    for (edit, sql) in pending.iter().zip(&statements) {
+    for (edit, (sql, bound)) in pending.iter().zip(&statements) {
         // An `UPDATE` or a `DELETE` keyed by a primary key changes exactly one row, so a driver that
         // reports none changed nothing, and saying "applied" would be a lie the data disagrees with.
         // Without this, a key that moved under the tab makes the edit a silent no-op: SQLite reads a
@@ -1189,14 +1210,15 @@ fn apply(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
         // matches no row at all. A row that is gone (deleted elsewhere) lands here too, and the user
         // should hear about it rather than be told their edit landed.
         let one_row = matches!(edit.kind, EditKind::SetCell | EditKind::DeleteRow);
-        let failure = match run_sql(session, conn, sql, Some(1)) {
-            Ok(result) if one_row && result.affected == 0 => Some(Error::config(format!(
-                "the edit changed no row, so nothing was applied: {sql}\n\
+        let failure =
+            match crate::cmd::run_prepared_sql(session, conn, &bound.sql, &bound.values, Some(1)) {
+                Ok(result) if one_row && result.affected == 0 => Some(Error::config(format!(
+                    "the edit changed no row, so nothing was applied: {sql}\n\
                  The row or the table may have moved under this tab — reload it and edit again."
-            ))),
-            Ok(_) => None,
-            Err(e) => Some(e),
-        };
+                ))),
+                Ok(_) => None,
+                Err(e) => Some(e),
+            };
         if let Some(e) = failure {
             if in_transaction {
                 let _ = session.driver_for(conn).and_then(|d| d.rollback());

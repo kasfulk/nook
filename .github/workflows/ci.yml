@@ -115,5 +115,8 @@ jobs:
       - name: mongo live tests
         run: cargo test -p nook-engine --test mongo_live
 
+      - name: bind writes battery
+        run: cargo test -p nook-drivers --test bind_writes
+
       - name: sqlserver battery
         run: scripts/live-check.sh "sqlserver://sa:NookTest123!@localhost:1433/master"

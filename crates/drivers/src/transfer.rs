@@ -3,8 +3,8 @@
 
 use std::time::Instant;
 
-use nook_core::{quote_qualified, sql_literal, Dialect, DriverKind, Error, Result, Value};
-use nook_model::{ddl, Catalog, ResultSet, Table};
+use nook_core::{quote_qualified, Dialect, DriverKind, Error, Result, Value};
+use nook_model::{ddl, Bound, Catalog, ResultSet, Table};
 
 use crate::Driver;
 
@@ -242,7 +242,7 @@ pub fn transfer_table(
             page
         };
         let fetched = page.rows.len();
-        let script = page.to_sql_inserts(
+        let inserts = page.bound_inserts(
             dst_schema.or(table.schema.as_deref()),
             &table.name,
             dst_dialect,
@@ -273,8 +273,8 @@ pub fn transfer_table(
             )?;
             report.statements += 1;
         }
-        for stmt in script.lines().filter(|l| !l.trim().is_empty()) {
-            if let Err(e) = dst.run(stmt.trim_end_matches(';'), 0) {
+        for b in &inserts {
+            if let Err(e) = dst.run_prepared(&b.sql, &b.values, 0) {
                 let _ = dst.rollback();
                 if opts.fail_fast {
                     return Err(e);
@@ -545,15 +545,17 @@ fn values_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Statements that turn the target into the source for the changed rows only.
-pub fn sync_statements(
+/// Statements that turn the target into the source for the changed rows only, with values bound.
+pub fn sync_bound(
     changes: &[RowChange],
     schema: Option<&str>,
     table: &str,
     dialect: Dialect,
-) -> Vec<String> {
+) -> Vec<Bound> {
     let mut out = Vec::new();
     for change in changes {
+        let mut values = Vec::new();
+        let target = quote_qualified(schema, table, dialect);
         let sql = match change.kind {
             RowChangeKind::Insert => {
                 let cols = change
@@ -562,73 +564,59 @@ pub fn sync_statements(
                     .map(|(c, _)| nook_core::quote_ident(c, dialect))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let vals = change
-                    .values
-                    .iter()
-                    .map(|(_, v)| sql_literal(v, dialect))
+                values.extend(change.values.iter().map(|(_, v)| v.clone()));
+                let slots = (1..=values.len())
+                    .map(|n| nook_core::placeholder(dialect, n))
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!(
-                    "INSERT INTO {} ({cols}) VALUES ({vals});",
-                    quote_qualified(schema, table, dialect)
-                )
+                format!("INSERT INTO {target} ({cols}) VALUES ({slots})")
             }
             RowChangeKind::Update => {
                 let sets = change
                     .values
                     .iter()
                     .map(|(c, v)| {
+                        values.push(v.clone());
                         format!(
                             "{} = {}",
                             nook_core::quote_ident(c, dialect),
-                            sql_literal(v, dialect)
+                            nook_core::placeholder(dialect, values.len())
                         )
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                let where_clause = change
-                    .key
-                    .iter()
-                    .map(|(c, v)| {
-                        if v.is_null() {
-                            format!("{} IS NULL", nook_core::quote_ident(c, dialect))
-                        } else {
-                            format!(
-                                "{} = {}",
-                                nook_core::quote_ident(c, dialect),
-                                sql_literal(v, dialect)
-                            )
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" AND ");
                 format!(
-                    "UPDATE {} SET {sets} WHERE {where_clause};",
-                    quote_qualified(schema, table, dialect)
+                    "UPDATE {target} SET {sets} WHERE {}",
+                    bound_key(&change.key, dialect, &mut values)
                 )
             }
-            RowChangeKind::Delete => {
-                let where_clause = change
-                    .key
-                    .iter()
-                    .map(|(c, v)| {
-                        format!(
-                            "{} = {}",
-                            nook_core::quote_ident(c, dialect),
-                            sql_literal(v, dialect)
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" AND ");
-                format!(
-                    "DELETE FROM {} WHERE {where_clause};",
-                    quote_qualified(schema, table, dialect)
-                )
-            }
+            RowChangeKind::Delete => format!(
+                "DELETE FROM {target} WHERE {}",
+                bound_key(&change.key, dialect, &mut values)
+            ),
         };
-        out.push(sql);
+        out.push(Bound { sql, values });
     }
     out
+}
+
+/// A key clause whose non-NULL parts are bound in order; NULL matches with `IS NULL` and no slot.
+fn bound_key(key: &[(String, Value)], dialect: Dialect, values: &mut Vec<Value>) -> String {
+    key.iter()
+        .map(|(c, v)| {
+            let column = nook_core::quote_ident(c, dialect);
+            if v.is_null() {
+                format!("{column} IS NULL")
+            } else {
+                values.push(v.clone());
+                format!(
+                    "{column} = {}",
+                    nook_core::placeholder(dialect, values.len())
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
 }
 
 /// What to do when a column differs on both sides.
@@ -853,25 +841,9 @@ pub fn speed_probe(
             ),
             0,
         )?;
-        for row in &rs.rows {
-            let values = row
-                .iter()
-                .map(|v| sql_literal(v, dialect))
-                .collect::<Vec<_>>()
-                .join(", ");
-            dst.run(
-                &format!(
-                    "INSERT INTO {} ({}) VALUES ({})",
-                    nook_core::quote_ident(&scratch, dialect),
-                    rs.columns
-                        .iter()
-                        .map(|c| nook_core::quote_ident(c, dialect))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    values
-                ),
-                0,
-            )?;
+        let inserts = rs.bound_inserts(None, &scratch, dialect);
+        for b in &inserts {
+            dst.run_prepared(&b.sql, &b.values, 0)?;
         }
         Ok(())
     })();
@@ -1212,20 +1184,20 @@ pub fn bidirectional(
         if dry_run {
             continue;
         }
-        let to_b = sync_statements(&resolved.changes, None, &fwd.table, dialect_b);
+        let to_b = sync_bound(&resolved.changes, None, &fwd.table, dialect_b);
         for chunk in to_b.chunks(batch.max(1)) {
             b.begin()?;
-            for stmt in chunk {
-                b.run(stmt, 0)?;
+            for b_stmt in chunk {
+                b.run_prepared(&b_stmt.sql, &b_stmt.values, 0)?;
                 report.applied += 1;
             }
             b.commit()?;
         }
-        let to_a = sync_statements(&resolved_back.changes, None, &fwd.table, dialect_a);
+        let to_a = sync_bound(&resolved_back.changes, None, &fwd.table, dialect_a);
         for chunk in to_a.chunks(batch.max(1)) {
             a.begin()?;
-            for stmt in chunk {
-                a.run(stmt, 0)?;
+            for a_stmt in chunk {
+                a.run_prepared(&a_stmt.sql, &a_stmt.values, 0)?;
                 report.applied += 1;
             }
             a.commit()?;
@@ -1332,11 +1304,11 @@ pub fn sync_data(
         if dry_run {
             continue;
         }
-        let statements = sync_statements(&changes, dst_schema, &table.name, dialect);
+        let statements = sync_bound(&changes, dst_schema, &table.name, dialect);
         for chunk in statements.chunks(batch.max(1)) {
             dst.begin()?;
             for stmt in chunk {
-                dst.run(stmt, 0)?;
+                dst.run_prepared(&stmt.sql, &stmt.values, 0)?;
                 report.applied += 1;
             }
             dst.commit()?;
@@ -1523,18 +1495,61 @@ mod tests {
     }
 
     #[test]
-    fn sync_statements_are_escaped_and_qualified() {
+    fn sync_bound_is_qualified_and_binds_values_in_placeholder_order() {
         let change = RowChange {
             kind: RowChangeKind::Update,
-            key: vec![("id".into(), Value::Int(7))],
-            values: vec![("note".into(), Value::text("o'brien"))],
+            key: vec![
+                ("id".into(), Value::Int(7)),
+                ("tenant".into(), Value::text("o'brien")),
+            ],
+            values: vec![("note".into(), Value::text("it's"))],
             was: vec![("note".into(), Value::text("old"))],
         };
-        let sql = sync_statements(&[change], Some("public"), "users", Dialect::Postgres);
-        assert_eq!(
-            sql[0],
-            "UPDATE \"public\".\"users\" SET \"note\" = 'o''brien' WHERE \"id\" = 7;"
+        let bound = sync_bound(
+            std::slice::from_ref(&change),
+            Some("public"),
+            "users",
+            Dialect::Postgres,
         );
+        assert_eq!(
+            bound[0].sql,
+            "UPDATE \"public\".\"users\" SET \"note\" = $1 WHERE \"id\" = $2 AND \"tenant\" = $3"
+        );
+        assert_eq!(
+            bound[0].values,
+            vec![Value::text("it's"), Value::Int(7), Value::text("o'brien")]
+        );
+        for (kind, expected, expected_values) in [
+            (
+                RowChangeKind::Insert,
+                "INSERT INTO \"users\" (\"note\") VALUES ($1)",
+                vec![Value::text("it's")],
+            ),
+            (
+                RowChangeKind::Delete,
+                "DELETE FROM \"users\" WHERE \"id\" = $1 AND \"tenant\" = $2",
+                vec![Value::Int(7), Value::text("o'brien")],
+            ),
+        ] {
+            let mut change = change.clone();
+            change.kind = kind;
+            let bound = sync_bound(&[change], None, "users", Dialect::Postgres);
+            assert_eq!(bound[0].sql, expected);
+            assert_eq!(bound[0].values, expected_values);
+        }
+        // A NULL key part uses IS NULL and consumes no placeholder.
+        let mut null_key = change;
+        null_key.kind = RowChangeKind::Delete;
+        null_key.key = vec![
+            ("id".into(), Value::Null),
+            ("tenant".into(), Value::text("o'brien")),
+        ];
+        let bound = sync_bound(&[null_key], None, "users", Dialect::Postgres);
+        assert_eq!(
+            bound[0].sql,
+            "DELETE FROM \"users\" WHERE \"id\" IS NULL AND \"tenant\" = $1"
+        );
+        assert_eq!(bound[0].values, vec![Value::text("o'brien")]);
     }
 
     #[test]
@@ -1563,6 +1578,91 @@ mod tests {
         assert!(report.errors().is_empty());
         let check = dst.run("SELECT count(*) FROM users", 1).expect("count");
         assert_eq!(check.rows[0][0], Value::Int(2));
+    }
+
+    #[test]
+    fn transfer_round_trips_values_that_break_sql_text() {
+        let mut src = Sqlite::memory().expect("src");
+        src.run("CREATE TABLE hostile (id INTEGER PRIMARY KEY, v BLOB)", 0)
+            .expect("setup src");
+        let hostile = [
+            Value::text("back\\slash"),
+            Value::text(""),
+            Value::text("it's"),
+            Value::Bytes(vec![0x00, 0x27, 0xff]),
+            Value::text("🙂"),
+            Value::text("nul\0inside"),
+        ];
+        for (i, v) in hostile.iter().enumerate() {
+            src.run_prepared(
+                "INSERT INTO hostile (id, v) VALUES (?, ?)",
+                &[Value::Int(i as i64 + 1), v.clone()],
+                0,
+            )
+            .expect("seed src");
+        }
+        let mut dst = Sqlite::memory().expect("dst");
+        let catalog = src.catalog().expect("catalog");
+        let report = transfer(
+            &mut src,
+            &mut dst,
+            &catalog,
+            &["hostile".to_string()],
+            None,
+            &TransferOptions::default(),
+            &mut |_| {},
+        )
+        .expect("transfer");
+        assert_eq!(report.rows(), hostile.len() as u64);
+        assert!(report.errors().is_empty());
+        let back = dst
+            .run("SELECT id, v FROM hostile ORDER BY id", 10)
+            .expect("read back");
+        assert_eq!(back.rows.len(), hostile.len());
+        for (i, expected) in hostile.iter().enumerate() {
+            assert_eq!(&back.rows[i][1], expected, "row {}", i + 1);
+        }
+    }
+
+    #[test]
+    fn sync_apply_round_trips_values_that_break_sql_text() {
+        let mut src = Sqlite::memory().expect("src");
+        src.run_script(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, b BLOB);\
+             INSERT INTO t VALUES (1,'back\\slash',X'0027ff'),(2,'it''s',NULL);",
+            10,
+        )
+        .expect("setup src");
+        let mut dst = Sqlite::memory().expect("dst");
+        dst.run_script(
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, b BLOB);\
+             INSERT INTO t VALUES (1,'old',NULL),(3,'gone',NULL);",
+            10,
+        )
+        .expect("setup dst");
+        let catalog = src.catalog().expect("catalog");
+        let report = sync_data(
+            &mut src,
+            &mut dst,
+            &catalog,
+            &["t".to_string()],
+            None,
+            100,
+            false,
+            &mut |_| {},
+        )
+        .expect("apply");
+        assert_eq!(
+            (report.inserts(), report.updates(), report.deletes()),
+            (1, 1, 1)
+        );
+        let rs = dst
+            .run("select id, v, b from t order by id", 10)
+            .expect("read back");
+        assert_eq!(rs.rows.len(), 2);
+        assert_eq!(rs.rows[0][1], Value::text("back\\slash"));
+        assert_eq!(rs.rows[0][2], Value::Bytes(vec![0x00, 0x27, 0xff]));
+        assert_eq!(rs.rows[1][1], Value::text("it's"));
     }
 
     #[test]

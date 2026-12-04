@@ -3,8 +3,10 @@
 //! Uses the simple query protocol on purpose: it hands every value back as text, so `numeric`,
 //! `int8` and `timestamptz` keep full precision without a per-type decoder, and multi-statement
 //! scripts work the way the editor submits them.
-//! ponytail: text protocol only, no binary results and no bind parameters — add a prepared path
-//! when a feature needs parameter binding or binary blobs at scale.
+//! The read path stays on that protocol; the write paths bind their values through the extended
+//! protocol (`run_prepared`), so data never travels inside the statement text. Reads gain bind when
+//! a feature needs it — a bound read returns binary, which needs a per-type decoder for every
+//! column it touches.
 
 use std::time::{Duration, Instant};
 
@@ -166,14 +168,22 @@ fn describe(error: &postgres::Error, cfg: Option<&ConnectionConfig>) -> String {
 /// Needed because the prepared path gets binary results and the crate's `FromSql` impls only cover a
 /// handful of types (no `numeric`, no `json` without a feature flag).
 #[derive(Debug)]
-struct Raw(Vec<u8>);
+struct Raw(Option<Vec<u8>>);
 
 impl Raw {
     /// Parameters are sent as text, which every type accepts through its input function.
+    ///
+    /// `None` is SQL NULL; a `Some` empty payload is the empty string, which is a different value and
+    /// the reason this is an `Option`. Binary rides in `bytea`'s own text form so a blob that is not
+    /// UTF-8 survives instead of becoming replacement characters.
     fn from_value(v: &Value) -> Raw {
         Raw(match v {
-            Value::Null => return Raw(Vec::new()),
-            other => other.as_text().into_bytes(),
+            Value::Null => None,
+            Value::Bytes(b) => {
+                let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+                Some(format!("\\x{hex}").into_bytes())
+            }
+            other => Some(other.as_text().into_bytes()),
         })
     }
 }
@@ -185,12 +195,13 @@ impl postgres::types::ToSql for Raw {
         out: &mut postgres::types::private::BytesMut,
     ) -> std::result::Result<postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>>
     {
-        // An empty payload is how a NULL is spelled here; every non-NULL value is non-empty text.
-        if self.0.is_empty() {
-            return Ok(postgres::types::IsNull::Yes);
+        match &self.0 {
+            None => Ok(postgres::types::IsNull::Yes),
+            Some(bytes) => {
+                out.extend_from_slice(bytes);
+                Ok(postgres::types::IsNull::No)
+            }
         }
-        out.extend_from_slice(&self.0);
-        Ok(postgres::types::IsNull::No)
     }
 
     fn accepts(_ty: &Type) -> bool {
@@ -218,7 +229,7 @@ impl<'a> postgres::types::FromSql<'a> for Raw {
         _ty: &Type,
         raw: &'a [u8],
     ) -> std::result::Result<Raw, Box<dyn std::error::Error + Sync + Send>> {
-        Ok(Raw(raw.to_vec()))
+        Ok(Raw(Some(raw.to_vec())))
     }
 
     fn accepts(_ty: &Type) -> bool {
@@ -568,6 +579,20 @@ impl Driver for Postgres {
             .iter()
             .map(|v| v as &(dyn postgres::types::ToSql + Sync))
             .collect();
+        if !nook_core::returns_rows(sql) {
+            // `query` reports no row count for a write, and `grid.apply` refuses an edit that
+            // changed nothing on that count. `execute` is the same extended-protocol round trip
+            // and hands the number back.
+            let affected = self
+                .client
+                .execute(sql, &params)
+                .map_err(|e| Error::query(describe(&e, None)))?;
+            return Ok(ResultSet {
+                affected,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                ..ResultSet::default()
+            });
+        }
         let rows = self
             .client
             .query(sql, &params)
@@ -593,7 +618,11 @@ impl Driver for Postgres {
                     .map_err(|e| Error::query(describe(&e, None)))?;
                 vals.push(match raw {
                     None => Value::Null,
-                    Some(raw) => decode_raw(&raw.0, column.type_(), column.name())?,
+                    Some(raw) => decode_raw(
+                        raw.0.as_deref().unwrap_or(&[]),
+                        column.type_(),
+                        column.name(),
+                    )?,
                 });
             }
             rs.rows.push(vals);
@@ -1154,4 +1183,37 @@ pub fn fetch_estimates(db: &mut Postgres) -> Result<Vec<(String, i64)>> {
         .filter(|r| r.len() >= 2)
         .filter_map(|r| r[1].parse::<i64>().ok().map(|n| (r[0].clone(), n)))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use postgres::types::ToSql;
+
+    fn encodes(v: &Value, ty: &Type) -> (bool, Vec<u8>) {
+        let raw = Raw::from_value(v);
+        let mut out = Default::default();
+        let null = raw.to_sql(ty, &mut out).expect("text payload encodes");
+        (matches!(null, postgres::types::IsNull::Yes), out.to_vec())
+    }
+
+    #[test]
+    fn a_null_binds_as_sql_null() {
+        let (null, _) = encodes(&Value::Null, &Type::TEXT);
+        assert!(null);
+    }
+
+    #[test]
+    fn empty_text_binds_as_empty_text_not_null() {
+        let (null, payload) = encodes(&Value::Text(String::new()), &Type::TEXT);
+        assert!(!null, "an empty string must not become NULL");
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    fn bytes_bind_as_bytea_text() {
+        let (null, payload) = encodes(&Value::Bytes(vec![0x00, 0x27, 0xff]), &Type::BYTEA);
+        assert!(!null);
+        assert_eq!(payload, b"\\x0027ff");
+    }
 }

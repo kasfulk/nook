@@ -927,3 +927,94 @@ fn the_import_wizard_previews_a_dbf_without_writing() {
         "the wizard writes nothing: {objects}"
     );
 }
+
+// ---------------------------------------------------------------- bound writes
+
+/// Values a literal writer can corrupt: a quote, a backslash, an empty cell, an embedded NUL and
+/// an emoji. The CSV import has no blob column, so the byte case is covered by grid and datagen.
+#[test]
+fn csv_import_append_round_trips_hostile_text() {
+    let mut f = Fixture::new("hostile-append");
+    let path = f.file(
+        "hostile-append.csv",
+        "id,txt\n1,\"it's\"\n2,back\\slash\n3,\"\"\n4,\"a\u{0}b\"\n5,\"\u{1f642}\"\n",
+    );
+    f.run(
+        "tools.importCsv",
+        json!({"conn": f.conn.clone(), "path": path, "table": "hostile", "create_table": true}),
+    );
+    let out = f.sql("SELECT id, txt FROM hostile ORDER BY id");
+    let wanted = [
+        "it's".to_string(),
+        "back\\slash".to_string(),
+        String::new(),
+        "a\u{0}b".to_string(),
+        "\u{1f642}".to_string(),
+    ];
+    let rows = out["objects"].as_array().expect("rows");
+    assert_eq!(rows.len(), wanted.len());
+    for (row, text) in rows.iter().zip(&wanted) {
+        assert_eq!(row["txt"], json!(text), "row {:?}", row["id"]);
+    }
+}
+
+#[test]
+fn csv_import_upsert_round_trips_hostile_text() {
+    let mut f = Fixture::new("hostile-upsert");
+    f.sql("CREATE TABLE hostile (id INTEGER PRIMARY KEY, txt TEXT UNIQUE)");
+    let path = f.file(
+        "hostile-upsert.csv",
+        "id,txt\n1,\"it's\"\n2,back\\slash\n3,\"\"\n4,\"a\u{0}b\"\n5,\"\u{1f642}\"\n",
+    );
+    f.run(
+        "tools.importCsv",
+        json!({
+            "conn": f.conn.clone(), "path": path, "table": "hostile",
+            "mode": "upsert", "key": ["id"],
+        }),
+    );
+    let path = f.file("hostile-upsert-again.csv", "id,txt\n1,\"it's again\"\n");
+    f.run(
+        "tools.importCsv",
+        json!({
+            "conn": f.conn.clone(), "path": path, "table": "hostile",
+            "mode": "upsert", "key": ["id"],
+        }),
+    );
+    let out = f.sql("SELECT id, txt FROM hostile ORDER BY id");
+    let wanted = [
+        "it's again".to_string(),
+        "back\\slash".to_string(),
+        String::new(),
+        "a\u{0}b".to_string(),
+        "\u{1f642}".to_string(),
+    ];
+    let rows = out["objects"].as_array().expect("rows");
+    assert_eq!(rows.len(), wanted.len());
+    for (row, text) in rows.iter().zip(&wanted) {
+        assert_eq!(row["txt"], json!(text), "row {:?}", row["id"]);
+    }
+}
+
+/// Datagen's `apply` used to execute the human-readable INSERT script it also returns; hostile
+/// generator output must reach the server as bindings, not as re-parsed text. Generators only
+/// produce text, so the byte case is covered by grid.blobEditor instead.
+#[test]
+fn datagen_apply_round_trips_hostile_text() {
+    let mut f = Fixture::new("hostile-datagen");
+    f.sql("CREATE TABLE hostile (id INTEGER PRIMARY KEY AUTOINCREMENT, txt TEXT)");
+    let out = f.run(
+        "tools.datagen",
+        json!({
+            "conn": f.conn.clone(), "table": "hostile", "rows": 1, "apply": true,
+            "overrides": {"txt": "pick:it's|back\\slash||a\u{0}b|\u{1f642}"}
+        }),
+    );
+    assert_eq!(out["inserted"], json!(1), "{out}");
+    let row = f.sql("SELECT txt FROM hostile");
+    let text = row["objects"][0]["txt"].as_str().expect("txt");
+    assert!(
+        ["it's", "back\\slash", "", "a\u{0}b", "\u{1f642}"].contains(&text),
+        "unexpected generated text: {text:?}"
+    );
+}

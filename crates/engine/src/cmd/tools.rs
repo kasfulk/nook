@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use nook_core::{quote_ident, quote_qualified, sql_literal, Dialect, Error, Result, Value};
+use nook_core::{quote_ident, quote_qualified, Dialect, Error, Result, Value};
 use nook_model::ddl;
 use serde_json::json;
 
@@ -152,10 +152,43 @@ fn datagen_cmd(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
 
     if p.bool_opt("apply", false) {
         let limit = session.settings.max_rows;
-        let statements: Vec<&str> = script.lines().take(limit).collect();
+        // The script is the text a human reads and the `out` file; the write itself binds the
+        // generated values so a quote or a non-UTF-8 byte never has to survive literal parsing.
+        let keep: Vec<(String, usize)> = spec
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                !(spec.skip_identity
+                    && table
+                        .column(&c.name)
+                        .map(|col| col.auto_increment)
+                        .unwrap_or(false))
+            })
+            .map(|(i, c)| (c.name.clone(), i))
+            .collect();
+        let bound: Vec<nook_model::Bound> = generated
+            .iter()
+            .take(limit)
+            .map(|row| {
+                let columns: Vec<String> = keep.iter().map(|(name, _)| name.clone()).collect();
+                let values: Vec<Value> = keep
+                    .iter()
+                    .map(|(_, i)| row.get(*i).cloned().unwrap_or(Value::Null))
+                    .collect();
+                nook_model::insert_bound(
+                    table.schema.as_deref(),
+                    &table.name,
+                    &columns,
+                    &values,
+                    dialect,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         session.driver_for(index)?.begin()?;
-        for statement in &statements {
-            if let Err(e) = run_sql(session, index, statement, Some(1)) {
+        for b in &bound {
+            if let Err(e) = crate::cmd::run_prepared_sql(session, index, &b.sql, &b.values, Some(1))
+            {
                 let _ = session.driver_for(index).and_then(|d| d.rollback());
                 return Err(e);
             }
@@ -163,9 +196,9 @@ fn datagen_cmd(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
         session.driver_for(index)?.commit()?;
         session.log(
             Level::Success,
-            format!("inserted {} generated rows", statements.len()),
+            format!("inserted {} generated rows", bound.len()),
         );
-        out["inserted"] = json!(statements.len());
+        out["inserted"] = json!(bound.len());
     }
 
     if let Some(path) = p.str_opt("out") {
@@ -267,7 +300,6 @@ impl ImportMode {
 
 /// Everything the row loop needs, resolved once from the catalog and the parameters.
 struct ImportPlan {
-    target: String,
     columns: Vec<String>,
     types: Vec<Option<String>>,
     dialect: Dialect,
@@ -431,7 +463,6 @@ where
     I: Iterator<Item = Result<Vec<String>>>,
 {
     let ImportPlan {
-        target,
         columns,
         types,
         dialect,
@@ -469,7 +500,7 @@ where
         stopped_at: None,
         stopped_because: None,
     };
-    let mut pending: Vec<String> = Vec::with_capacity(batch);
+    let mut pending: Vec<nook_model::Bound> = Vec::with_capacity(batch);
     let mut seen = 0usize;
     // An upsert cannot know per row whether it inserted or updated from the statement alone, so
     // the count comes from the table itself: a delta of the rows before and after is the only
@@ -503,8 +534,8 @@ where
                 infer_value(raw, types.get(i).and_then(|t| t.as_deref()))
             })
             .collect();
-        let sql = match mode {
-            ImportMode::Upsert => ddl::upsert_statement(
+        let b = match mode {
+            ImportMode::Upsert => ddl::upsert_bound(
                 reference.schema.as_deref(),
                 &reference.table,
                 &columns,
@@ -512,21 +543,15 @@ where
                 &values,
                 dialect,
             ),
-            _ => {
-                let column_list = columns
-                    .iter()
-                    .map(|c| quote_ident(c, dialect))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let literals = values
-                    .iter()
-                    .map(|v| sql_literal(v, dialect))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                format!("INSERT INTO {target} ({column_list}) VALUES ({literals});")
-            }
+            _ => nook_model::insert_bound(
+                reference.schema.as_deref(),
+                &reference.table,
+                &columns,
+                &values,
+                dialect,
+            )?,
         };
-        pending.push(sql);
+        pending.push(b);
         if pending.len() >= batch {
             match run_batch(session, index, &pending) {
                 Ok(()) => {
@@ -646,10 +671,13 @@ fn count_rows(
     Ok(n)
 }
 
-fn run_batch(session: &mut Session, index: usize, statements: &[String]) -> Result<()> {
+fn run_batch(session: &mut Session, index: usize, statements: &[nook_model::Bound]) -> Result<()> {
     session.driver_for(index)?.begin()?;
-    for sql in statements {
-        if let Err(e) = session.driver_for(index)?.run(sql, 0) {
+    for b in statements {
+        if let Err(e) = session
+            .driver_for(index)?
+            .run_prepared(&b.sql, &b.values, 0)
+        {
             let _ = session.driver_for(index).and_then(|d| d.rollback());
             return Err(e);
         }
@@ -708,9 +736,7 @@ fn prepare_import(
         mapping.as_ref(),
         &key,
     )?;
-    let target = quote_qualified(reference.schema.as_deref(), &reference.table, dialect);
     Ok(ImportPlan {
-        target,
         columns,
         types,
         dialect,

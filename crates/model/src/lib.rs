@@ -18,10 +18,35 @@ pub use diagram::{
     forward_engineer, layout as layout_diagram, Diagram, DiagramDocument, DiagramEdge, DiagramNode,
 };
 pub use diff::{diff as diff_catalogs, Change, ChangeKind};
-pub use edit::{plan as plan_edits, plan_update, EditKind, RowEdit};
+pub use edit::{insert_bound, plan as plan_edits, plan_bound, plan_update, EditKind, RowEdit};
 
 use nook_core::{quote_qualified, sql_literal, Dialect, Value};
 use serde::{Deserialize, Serialize};
+
+/// One statement whose values travel beside it and are bound by the server.
+///
+/// `sql` carries the driver's placeholders instead of the data, and `values` fills them in the order
+/// they appear; nothing a user typed reaches the statement text. The literal builders stay for the
+/// text a human reads — the pending-change preview, dumps, exports, dry-run reports.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bound {
+    pub sql: String,
+    pub values: Vec<Value>,
+}
+
+/// Render one value for a builder: a literal for the preview text, or a placeholder plus its slot.
+///
+/// One function for both so the literal and bound forms of a statement cannot disagree about which
+/// value goes where — the bound one only changes the spelling, not the order.
+pub(crate) fn bind_slot(bind: Option<&mut Vec<Value>>, dialect: Dialect, v: &Value) -> String {
+    match bind {
+        None => sql_literal(v, dialect),
+        Some(values) => {
+            values.push(v.clone());
+            nook_core::placeholder(dialect, values.len())
+        }
+    }
+}
 
 // `serde(default)` on the struct: a model document is written by hand and by other tools, and a
 // missing `auto_increment` is not a different column — it is the default one.
@@ -561,6 +586,31 @@ impl ResultSet {
         out
     }
 
+    /// The same inserts as `to_sql_inserts`, with each value bound instead of rendered.
+    pub fn bound_inserts(&self, schema: Option<&str>, table: &str, dialect: Dialect) -> Vec<Bound> {
+        let target = quote_qualified(schema, table, dialect);
+        let cols = self
+            .columns
+            .iter()
+            .map(|c| nook_core::quote_ident(c, dialect))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let slots = (1..=self.columns.len())
+            .map(|n| nook_core::placeholder(dialect, n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("INSERT INTO {target} ({cols}) VALUES ({slots})");
+        self.rows
+            .iter()
+            .map(|row| Bound {
+                sql: sql.clone(),
+                values: (0..self.columns.len())
+                    .map(|i| row.get(i).cloned().unwrap_or(Value::Null))
+                    .collect(),
+            })
+            .collect()
+    }
+
     /// Column index by name, for grid edits.
     pub fn index_of(&self, column: &str) -> Option<usize> {
         self.columns.iter().position(|c| c == column)
@@ -693,6 +743,27 @@ mod tests {
         // phantom row into the spreadsheet.
         assert_eq!(ResultSet::default().to_tsv(None, true), "");
         assert_eq!(ResultSet::default().to_tsv(None, false), "");
+    }
+
+    #[test]
+    fn bound_inserts_carry_values_beside_placeholders() {
+        let rs = ResultSet {
+            columns: vec!["id".into(), "name".into()],
+            column_types: vec!["int".into(), "text".into()],
+            rows: vec![
+                vec![Value::Int(1), Value::Null],
+                vec![Value::Int(2), Value::text("o'x")],
+            ],
+            ..ResultSet::default()
+        };
+        let b = rs.bound_inserts(None, "t", Dialect::Postgres);
+        assert_eq!(b.len(), 2);
+        assert_eq!(
+            b[0].sql,
+            "INSERT INTO \"t\" (\"id\", \"name\") VALUES ($1, $2)"
+        );
+        assert_eq!(b[0].values, vec![Value::Int(1), Value::Null]);
+        assert_eq!(b[1].values, vec![Value::Int(2), Value::text("o'x")]);
     }
 
     #[test]

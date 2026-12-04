@@ -28,8 +28,10 @@ go through the same `grid.editCell` / pending-changes path as the grid.
 
 Shipped: name mapping via `columnMapping` (`src=target` pairs) for CSV/JSON imports in
 `tools.importCsv`/`tools.importJson` and for `transfer.data`, validated against the destination
-catalog; mapping refuses `tables: ["*"]`. Still open: the import wizard UI does not surface a
-mapping editor — it is parameter-level today. (`tools.importWizard`, `transfer.columnMapping`)
+catalog; mapping refuses `tables: ["*"]`. The wizard's Mapping section picks each file column's
+target from the table's own columns, and `tools.importWizard` takes the same `columnMapping`, so
+an edited mapping is validated by the dry run before anything is written. (`tools.importWizard`,
+`transfer.columnMapping`)
 
 ## 4. ~~Trigger, function and sequence editors~~ — done
 
@@ -73,9 +75,11 @@ Shipped: every run from the editor goes through `sql.runAsync` — the worker di
 the script's statements in order, reporting `i/n` on the pill, recording one `StatementRun` and one
 history row per statement, and refreshing the catalog when a statement may change the shape — and the
 editor paints the running state the design specifies while it is in flight: a `.prog` hairline, an
-`Executing i/n…` pill, and a live `Stop`. `pump_runner` advances the worker each frame. Still open:
-the right pane's own Run stays blocking, because `show_pane` takes `SplitState` out of the tab for
-the paint; it needs its own register before it can stream.
+`Executing i/n…` pill, and a live `Stop`. `pump_runner` advances the worker each frame.
+
+Shipped: the right pane of a split tab routes its Run the same way — `sql.runAsync` with
+`pane: "right"`, the same running state in its own toolbar, and its own `Stop` — so its rows stream
+into `SplitState.results` while the frame keeps drawing and the left pane's results stay put.
 
 ## 8. ~~Visual explain plans and a profiler~~ — done
 
@@ -118,15 +122,14 @@ the finished file to a second location and prunes older copies.
 Still open:
 
 - An HTTP tunnel for locked-down networks (`conn.httpTunnel`).
-- Windows and Linux builds (`platform.windows`, `platform.linux`). The keychain work in phase 9 gives
-  Linux a `secret-tool` backend, but no build is produced or tested for either platform.
-- A modelled-layout editor: move boxes by hand, save and load a model file (`diagram.manualLayout`).
-  Loading a model exists (`diagram.modelFile`); dragging boxes does not.
 - Cloud and team features: shared query library, synced settings (`cloud.*`).
 
 Shipped since this list was written — struck through rather than deleted, so the record of what was
 planned stays readable:
 
+- ~~A modelled-layout editor: move boxes by hand, save and load a model file (`diagram.manualLayout`)~~
+  — the canvas drags boxes and persists each one through `diagram.manualLayout`, the tab and the SVG
+  export both read the saved positions, and `diagram.modelFile` round-trips them.
 - ~~Copy a view definition when synchronizing structures~~
 - ~~Bi-directional and rule-based sync (`sync.bidirectional`, `sync.conflictRules`)~~
 - ~~Blob editing (`grid.blobEditor`)~~
@@ -136,12 +139,45 @@ planned stays readable:
 - ~~SSH-by-password (`conn.sshPassword`)~~ — and the "needs the login keychain" note it carried is gone:
   macOS uses `security`, Linux `secret-tool`, and Windows has no keychain so the profile keeps the
   password.
+- ~~Windows and Linux builds (`platform.windows`, `platform.linux`)~~ — CI builds, lints and tests
+  both, the release workflow ships both, and `platform.windows`/`platform.linux` now report the
+  runner and target behind each claim.
+- ~~Export to DBF (`tools.exportDbf`)~~ — dBASE III beside the reader, every field text, over-wide
+  values refused.
+- ~~Print a diagram to PDF (`diagram.exportPdf`)~~ — one A4 landscape page, Latin-1 labels only.
+
+## 13. ~~Bind parameters on the write paths~~ — done
+
+Every write that carries user data now binds the values server-side instead of rendering them into
+the statement text: grid apply, imports (append and upsert), transfer between two connections, sync
+in both directions plus the delete half, data generation and the speed probe. `nook_model::Bound`
+carries a statement's placeholder SQL beside its values, and the drivers execute it through
+`Driver::run_prepared` — `?` on SQLite and MySQL, `$n` on PostgreSQL, `@pN` on SQL Server, spelled by
+`nook_core::placeholder`.
+
+The seam needed two repairs before writes could ride it. PostgreSQL's bind adapter treated an empty
+payload as NULL, so an empty string would have been written as NULL, and it sent `Bytes` through
+`as_text()`, which replaces invalid UTF-8 — a blob is now bound in `bytea`'s own text form. Its write
+path now uses `execute` rather than `query`, so `affected` is real and `grid.apply` can still refuse
+an edit that matched no row.
+
+What stays literal, on purpose: the pending-change preview, dump scripts, SQL export, dry-run
+reports and the datagen script file. Those are text a human reads or replays, and each one comes from
+the same internal builder as its bound twin, so the preview shows the statement that actually runs.
+
+Measured: 2,000 single-row inserts into PostgreSQL 14 — 237 ms literal against 215 ms bound, so a
+batched `VALUES` statement buys nothing at this size. Verified live against PostgreSQL 14 and MySQL
+26.7. SQL Server takes the same route — `Query::execute` for a statement that returns no rows, so its
+row count is real — and the battery that proves it runs in the CI `live-engines` job, which is the
+only place with a server to run it against.
 
 ## Known quality ceilings, not gaps
 
 These are deliberate and documented where they live (see `docs/architecture.md`):
 
-- PostgreSQL uses the simple query protocol: exact `numeric` text, no bind parameters yet.
-- Edits, imports, transfers and dumps build client-side literals through `sql_literal`.
+- PostgreSQL *reads* stay on the simple query protocol: exact `numeric` text, no binary decoding.
+  Writes bind (see §13).
+- A dump, a SQL export or a saved datagen script is text and stays literal by definition.
 - PostgreSQL DDL is generated from the catalog rather than asked of the server.
-- The ER layout is deterministic; there is no physics or manual arrangement.
+- The ER layout is deterministic; no physics, no auto-arrangement. Saved box positions override it
+  (`diagram.manualLayout`), but nothing else moves a box.

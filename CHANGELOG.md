@@ -23,6 +23,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Release builds now publish `checksums.txt` plus a rendered Homebrew formula (`nook.rb`) and
   Scoop manifest (`nook.json`) as release assets; see `packaging/README.md` for tap/bucket setup.
 
+### Fixed
+- Writes bind their values instead of rendering them into SQL text: grid apply, imports (append and
+  upsert), the transfer, sync in both directions plus the delete half, data generation, and the speed
+  probe. Values reach the server through its own parameter protocol (`?`, `$n`, `@pN`), so a
+  backslash survives a server whose string rules disagree with a literal (MySQL
+  `NO_BACKSLASH_ESCAPES`), a blob travels as bytes, and an empty string stays an empty string. On
+  PostgreSQL the prepared seam had to learn both cases first — an empty payload had meant NULL and
+  `Bytes` went through a UTF-8 lossy conversion — and the write path now uses `execute`, so the
+  affected count is real and an edit that matched no row is still refused. The pending-change
+  preview, dumps, exports, dry-run reports and the saved datagen script stay literal SQL.
+- The light theme's `ok` token is a step darker (`#0f7a49` -> `#0d7444`) so every data type
+  colour clears 4.5:1 on the grid's hover fill.
+
 ## [0.1.0] - 2026-10-28
 
 First public release. Nook is a Navicat-style database workbench for SQLite, PostgreSQL, and MySQL, shipped as a desktop app (`nook`), a CLI (`nook-cli`), and an MCP server for agents.

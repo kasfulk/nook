@@ -13,7 +13,7 @@ crates below it, and nothing below L5 depends on egui.
 
 | Layer | Crate | Lines | Job |
 |---|---|---|---|
-| L0 | `nook-core` | 1.1k | `Error`/`Result`, `Value` (the one cell type), `ConnectionConfig` with SSH and SSL settings, dialect quoting and literals, `returns_rows` |
+| L0 | `nook-core` | 1.1k | `Error`/`Result`, `Value` (the one cell type), `ConnectionConfig` with SSH and SSL settings, dialect quoting, literals and placeholders, `returns_rows` |
 | L1 | `nook-model` | 3.2k | `Catalog`, `Schema`, `Table`, `Column`, `Index`, `ForeignKey`, `DbProcess`, `DbUser`, `ServerInfo`, `ResultSet`; grid edit plans; DDL for the three SQL dialects plus SQL Server; structure diff; ER layout |
 | L2 | `nook-ai` | 1.4k | chat client for the 7 providers over two wire formats, endpoint normalisation, API keys, and the `@table` prompt context |
 | L2 | `nook-drivers` | 10.1k | `Driver` trait + `sqlite`, `pg`, `mysql`, `sqlserver`, `redis`, `mongo`; statement splitting (incl. T-SQL `GO`); data transfer; row-level sync; `.sql` dump; `.xlsx` read (calamine) and write; backup and restore through the vendor tools (`.sql` replay for SQL Server, Redis, MongoDB) |
@@ -159,7 +159,7 @@ process table. This is the pre-existing path for SSH and database passwords too,
 
 ## Testing
 
-- 806 `#[test]` functions across the workspace (measured with `grep -rn '#[test]' crates apps xtask --include='*.rs' | wc -l`), 113 of them in the UI crate: quoting and literals,
+- 834 `#[test]` functions across the workspace (measured with `grep -rn '#[test]' crates apps xtask --include='*.rs' | wc -l`), 180 of them in the UI crate: quoting and literals,
   catalog types, DDL per dialect (incl. T-SQL), structure diff, ER layout, statement splitting
   (incl. `GO`), edit planning, data generation determinism, report shaping, schedules, profiles,
   MCP JSON-RPC, the AI wire formats and prompt building, and every command against junk
@@ -231,6 +231,14 @@ process table. This is the pre-existing path for SSH and database passwords too,
 - **A result tab cannot be closed.** The register's tab row is one tab per statement of the last run —
   the run's own shape — so closing one would ask what the editor should then run. Re-running a script
   reopens every tab it holds; the upgrade path is a per-tab `closed` flag the next run respects.
+- **A pinned result is a copy, in a read-only tab.** `sql.pinnedResult` clones a statement's own
+  `ResultSet` into a new `TabKind::Pinned` tab carrying the statement and the moment, so a later run
+  of the source tab, or closing it, cannot discard what was on screen. The tab paints no editor and
+  no toolbar, and the editor-writing commands refuse it by name: a tab that cannot run is what keeps
+  the snapshot honest. The copy travels in the tab snapshot too, so it comes back after a restart
+  with `at == 0` — "pinned at an unknown time", because a snapshot is not a clock. `ponytail:` the
+  ceiling is size: a large pinned result enlarges the snapshot file, and the upgrade path is keeping
+  the rows in the app's own SQLite store and snapshotting a reference.
 - **The register's staleness is the text the run's request came from.** `SqlState::ran_script` is
   stamped in `begin_run` from the text the command was issued against: the `sql` it resolved —
   `sql.run`'s parameter — which is the tab's own text when the command was given none. The three
@@ -312,12 +320,17 @@ process table. This is the pre-existing path for SSH and database passwords too,
   above the register) is not painted: `SqlState.results` is the current run only, and the register's
   tab row already names each statement's outcome. The ceiling is a session-level run log, which the
   engine would have to keep.
-- **Text protocol for PostgreSQL.** `numeric` precision is exact and the code is small; the price is
-  no binary results and no bind parameters. A prepared path can be added behind the same trait when a
-  feature needs it.
-- **Client-side literals for edits and transfers.** One function (`sql_literal`) escapes values for the
-  grid, the import wizard, the transfer, the sync and the dump, which is why they share one code path.
-  Parameterised execution is the upgrade path for very large or binary-heavy loads.
+- **Text protocol for PostgreSQL reads.** Reads stay on the simple query protocol: `numeric` precision
+  is exact and the code is small, and the price is paid only where it is visible — no binary result
+  decoding. Writes bind through the extended protocol (`run_prepared`), so no data value rides inside
+  a statement; a bound read is available behind the same seam when a feature needs binary transfers.
+- **Writes bind, previews render.** Every path that writes user data — grid apply, imports (append and
+  upsert), the transfer, sync in both directions and the delete half, data generation — carries its
+  values beside the statement (`nook_model::Bound`) and executes through `Driver::run_prepared`. The
+  literal builders (`sql_literal`) stay exactly where a human reads or replays the text: the
+  pending-change preview, dump scripts, SQL export, dry-run reports, and the generated script a
+  datagen run can save. The two forms of each statement come from one internal builder, so the preview
+  and the execution cannot disagree about a `WHERE` clause.
 - **Per-connection current-thread tokio runtime for the async drivers.** The whole
   workspace is sync and `Driver` methods are `&mut self`, so one operation is in
   flight per connection: `asyncrt` owns a `Builder::new_current_thread()` runtime
@@ -343,6 +356,15 @@ process table. This is the pre-existing path for SSH and database passwords too,
   statement from the catalog: indexes and foreign keys included, formatting not identical to
   `pg_dump`. MySQL and SQLite ask the server.
 - **ASCII-safe SVG diagrams.** No external fonts, no scripts, escaping tested.
+- **DBF export writes text fields only.** `dbf::write` emits dBASE III with every column type `C`,
+  so a numeric or date column keeps its meaning only in its text; `ponytail:` infer `N`/`D`/`L` per
+  column when a reader outside this repository has to sort or sum the file. A value wider than 254
+  bytes is refused rather than cut, and field names are normalised to unique ten-byte ASCII.
+- **PDF diagrams are one A4 landscape page.** `diagram.exportPdf` flips the saved layout into PDF's
+  bottom-left origin and scales it uniformly into a 20 pt margin, shrinking a label that would
+  overflow its box down to 5 pt; built-in Helvetica is Latin-1 only, so a label outside it is
+  refused and named instead of drawn garbled. `ponytail:` one page; tile across pages when a schema
+  is large enough that the fitted labels stop being readable.
 - **Chip weight.** The design gives chips a 600 weight; egui's bundled proportional family has one
   weight, so chips read by colour, size and a pill radius instead. Bundling a bold family is the
   upgrade path if the weight ever has to carry meaning.

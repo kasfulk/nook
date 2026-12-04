@@ -664,6 +664,20 @@ impl Driver for Sqlserver {
         let limit = limit.max(1);
         let query = bind_query(sql, values);
         let mut rs = self.rt.block_on(async {
+            // A stream reports rows, not a row count, and `grid.apply` refuses an edit that
+            // changed nothing on that count. `execute` is the same protocol round trip and hands
+            // the number back, so a statement that returns no rows takes it.
+            if !nook_core::returns_rows(sql) {
+                let done = query
+                    .execute(&mut self.client)
+                    .await
+                    .map_err(|e| Error::query(describe(&e, None)))?;
+                return Ok::<ResultSet, Error>(ResultSet {
+                    affected: done.total(),
+                    elapsed_ms: 0.0,
+                    ..ResultSet::default()
+                });
+            }
             let mut stream = query
                 .query(&mut self.client)
                 .await

@@ -193,6 +193,18 @@ pub fn sql_literal(v: &Value, dialect: Dialect) -> String {
     }
 }
 
+/// The placeholder a driver wants for the `n`th bound value, numbered from 1.
+///
+/// SQLite and MySQL take a bare `?`; PostgreSQL names each slot `$n`; tiberius names its
+/// parameters, and the engine's own script rewriter spells that form `@pN` too.
+pub fn placeholder(dialect: Dialect, n: usize) -> String {
+    match dialect {
+        Dialect::Sqlite | Dialect::MySql => "?".to_string(),
+        Dialect::Postgres => format!("${n}"),
+        Dialect::SqlServer => format!("@p{n}"),
+    }
+}
+
 /// True when a statement is expected to hand rows back, used to pick a query path.
 pub fn returns_rows(sql: &str) -> bool {
     let head = sql.trim_start();
@@ -257,6 +269,15 @@ mod tests {
             sql_literal(&Value::Text("héllo".into()), Dialect::SqlServer),
             "N'héllo'"
         );
+    }
+
+    #[test]
+    fn placeholders_match_each_dialect() {
+        assert_eq!(placeholder(Dialect::Sqlite, 1), "?");
+        assert_eq!(placeholder(Dialect::MySql, 3), "?");
+        assert_eq!(placeholder(Dialect::Postgres, 1), "$1");
+        assert_eq!(placeholder(Dialect::Postgres, 12), "$12");
+        assert_eq!(placeholder(Dialect::SqlServer, 2), "@p2");
     }
 
     #[test]

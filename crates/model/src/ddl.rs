@@ -2,6 +2,8 @@
 
 use nook_core::{quote_ident, quote_qualified, sql_literal, Dialect, Error, Result, Value};
 
+use crate::{bind_slot, Bound};
+
 use crate::{Column, ForeignKey, Index, Table};
 
 /// Column definition as it appears inside `CREATE TABLE`.
@@ -249,15 +251,55 @@ pub fn upsert_statement(
     values: &[Value],
     dialect: Dialect,
 ) -> String {
+    format!(
+        "{};",
+        upsert_with(schema, table, columns, key, values, dialect, None)
+    )
+}
+
+/// The same upsert with the values bound by the server; `sql` carries placeholders and no
+/// trailing semicolon.
+pub fn upsert_bound(
+    schema: Option<&str>,
+    table: &str,
+    columns: &[String],
+    key: &[String],
+    values: &[Value],
+    dialect: Dialect,
+) -> Bound {
+    let mut bound = Vec::with_capacity(values.len());
+    let sql = upsert_with(
+        schema,
+        table,
+        columns,
+        key,
+        values,
+        dialect,
+        Some(&mut bound),
+    );
+    Bound { sql, values: bound }
+}
+
+fn upsert_with(
+    schema: Option<&str>,
+    table: &str,
+    columns: &[String],
+    key: &[String],
+    values: &[Value],
+    dialect: Dialect,
+    mut bind: Option<&mut Vec<Value>>,
+) -> String {
     let target = quote_qualified(schema, table, dialect);
     let column_list = columns
         .iter()
         .map(|c| quote_ident(c, dialect))
         .collect::<Vec<_>>()
         .join(", ");
+    // Every value appears exactly once in the statement — the conflict side reads the inserted row
+    // (`excluded.`, `VALUES()`, `src.`), never a second rendering of the same value.
     let literals = values
         .iter()
-        .map(|v| sql_literal(v, dialect))
+        .map(|v| bind_slot(bind.as_deref_mut(), dialect, v))
         .collect::<Vec<_>>()
         .join(", ");
     let updating: Vec<&String> = columns
@@ -274,7 +316,7 @@ pub fn upsert_statement(
             if updating.is_empty() {
                 format!(
                     "INSERT INTO {target} ({column_list}) VALUES ({literals}) \
-                     ON CONFLICT ({key_list}) DO NOTHING;"
+                     ON CONFLICT ({key_list}) DO NOTHING"
                 )
             } else {
                 let sets = updating
@@ -284,7 +326,7 @@ pub fn upsert_statement(
                     .join(", ");
                 format!(
                     "INSERT INTO {target} ({column_list}) VALUES ({literals}) \
-                     ON CONFLICT ({key_list}) DO UPDATE SET {sets};"
+                     ON CONFLICT ({key_list}) DO UPDATE SET {sets}"
                 )
             }
         }
@@ -297,7 +339,7 @@ pub fn upsert_statement(
                     .unwrap_or_else(|| "id".into());
                 format!(
                     "INSERT INTO {target} ({column_list}) VALUES ({literals}) \
-                     ON DUPLICATE KEY UPDATE {first} = {first};"
+                     ON DUPLICATE KEY UPDATE {first} = {first}"
                 )
             } else {
                 let sets = updating
@@ -310,7 +352,7 @@ pub fn upsert_statement(
                     .join(", ");
                 format!(
                     "INSERT INTO {target} ({column_list}) VALUES ({literals}) \
-                     ON DUPLICATE KEY UPDATE {sets};"
+                     ON DUPLICATE KEY UPDATE {sets}"
                 )
             }
         }
@@ -346,7 +388,7 @@ pub fn upsert_statement(
             };
             format!(
                 "MERGE INTO {target} AS t USING (VALUES ({literals})) AS src ({column_list}) \
-                 ON {on} {matched}WHEN NOT MATCHED THEN INSERT ({column_list}) VALUES ({src_values});"
+                 ON {on} {matched}WHEN NOT MATCHED THEN INSERT ({column_list}) VALUES ({src_values})"
             )
         }
     }
@@ -1018,5 +1060,27 @@ mod tests {
             drop_sequence(Some("public"), "s", Dialect::Postgres),
             "DROP SEQUENCE IF EXISTS \"public\".\"s\";"
         );
+    }
+
+    #[test]
+    fn upsert_bound_keeps_one_slot_per_column() {
+        let columns = vec!["id".to_string(), "email".to_string()];
+        let key = vec!["id".to_string()];
+        let values = vec![Value::Int(1), Value::text("o'x")];
+        let pg = upsert_bound(
+            Some("public"),
+            "u",
+            &columns,
+            &key,
+            &values,
+            Dialect::Postgres,
+        );
+        assert!(pg.sql.contains("VALUES ($1, $2)"), "{}", pg.sql);
+        assert!(pg.sql.contains("excluded.\"email\""), "{}", pg.sql);
+        assert!(!pg.sql.contains("o''x"), "{}", pg.sql);
+        assert_eq!(pg.values, values);
+        let ms = upsert_bound(None, "u", &columns, &key, &values, Dialect::SqlServer);
+        assert!(ms.sql.contains("(@p1, @p2)"), "{}", ms.sql);
+        assert_eq!(ms.values.len(), 2);
     }
 }
