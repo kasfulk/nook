@@ -1,4 +1,5 @@
-//! `sql.explainVisual`, `sql.profiler`, `monitor.locks`, `monitor.replication`, `monitor.alerts`.
+//! `sql.explainVisual`, `sql.profiler`, `monitor.locks`, `monitor.replication`, `monitor.alerts`,
+//! `tools.schemaAnalysis`.
 //!
 //! The lock and replication queries are engine-specific SQL that only a live server can prove, so
 //! what is asserted here is the part that holds on any engine: the shape of the answer, and the
@@ -367,4 +368,56 @@ fn a_privilege_audit_names_where_each_grant_came_from() {
         }
     }
     assert!(out["count"].as_u64().is_some(), "{out}");
+}
+
+#[test]
+fn a_schema_analysis_reports_each_kind_of_finding() {
+    let mut f = Fixture::new("schema-analysis");
+    f.run(
+        "sql.run",
+        json!({"sql": "CREATE TABLE orders (id INTEGER PRIMARY KEY, \
+                        user_id INTEGER NOT NULL REFERENCES users(id), note TEXT); \
+                        CREATE TABLE tags (name TEXT NOT NULL);"}),
+    );
+    let out = f.run("tools.schemaAnalysis", json!({}));
+    let findings = out["findings"].as_array().expect("findings");
+    let has = |kind: &str, table: &str, column: Option<&str>| {
+        findings
+            .iter()
+            .any(|f| f["kind"] == kind && f["table"] == table && f["column"].as_str() == column)
+    };
+    assert!(has("no_primary_key", "tags", None), "{out}");
+    assert!(has("no_index", "tags", None), "{out}");
+    assert!(has("fk_unindexed", "orders", Some("user_id")), "{out}");
+    assert!(!findings.iter().any(|f| f["table"] == "users"), "{out}");
+    assert_eq!(out["count"], json!(3), "{out}");
+    assert_eq!(out["tables"], json!(3), "{out}");
+}
+
+#[test]
+fn a_schema_analysis_filters_by_schema_and_refuses_an_unknown_one() {
+    let mut f = Fixture::new("schema-analysis-filter");
+    let all = f.run("tools.schemaAnalysis", json!({}));
+    let main = f.run("tools.schemaAnalysis", json!({"schema": "main"}));
+    assert_eq!(main["tables"], all["tables"], "{main}");
+    let message = f.refuse("tools.schemaAnalysis", json!({"schema": "nonesuch"}));
+    assert!(message.contains("no such schema"), "{message}");
+}
+
+#[test]
+fn a_rowid_primary_key_table_is_not_reported_as_unindexed() {
+    // An `INTEGER PRIMARY KEY` in SQLite lives in the table's own B-tree, so `index_list` shows
+    // nothing. That is a primary key, not a missing index, and flagging it would hit nearly every
+    // ordinary SQLite table.
+    let mut f = Fixture::new("schema-analysis-rowid");
+    f.run(
+        "sql.run",
+        json!({"sql": "CREATE TABLE solo (id INTEGER PRIMARY KEY, note TEXT);"}),
+    );
+    let out = f.run("tools.schemaAnalysis", json!({}));
+    let findings = out["findings"].as_array().expect("findings");
+    assert!(
+        !findings.iter().any(|x| x["table"] == "solo"),
+        "a rowid primary key table has nothing wrong with it: {out}"
+    );
 }

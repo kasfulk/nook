@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use nook_core::{quote_ident, quote_qualified, Dialect, Error, Result, Value};
-use nook_model::ddl;
+use nook_model::{ddl, TableKind};
 use serde_json::json;
 
 use crate::cmd::{dialect_name, run_sql};
@@ -65,6 +65,13 @@ pub fn commands() -> Vec<CommandSpec> {
             "Every table, column, type, key, default and comment, as Markdown or self-contained \
              HTML; one pass over the cached catalog, no new queries.",
         ),
+        CommandSpec::new("tools.schemaAnalysis", "Analyze schema", "Tools", schema_analysis)
+            .params(r#"{"schema":"public"}"#)
+            .help(
+                "One pass over the cached catalog, no new queries: tables without a primary key, \
+                 foreign-key columns without a leading index, and tables without any index. \
+                 Read-only.",
+            ),
         CommandSpec::new("tools.queryBuilder", "Query builder", "Tools", query_builder)
             .params(r#"{"from":[{"table":"users","alias":"u","columns":["id","email"]}],"where":"u.email like '%@example.com'","order_by":"u.id","limit":100}"#)
             .help("Builds a SELECT from a table/column/join description. Returns the SQL."),
@@ -2857,6 +2864,73 @@ fn data_dictionary(session: &mut crate::Session, p: &crate::Params) -> Result<se
             "format": format,
         })),
     }
+}
+
+/// One pass over the cached catalog, no new queries: tables without a primary key, foreign-key
+/// columns without a leading index, and tables without any index. Read-only.
+fn schema_analysis(session: &mut crate::Session, p: &crate::Params) -> Result<serde_json::Value> {
+    let index = session.resolve_conn(p)?;
+    let schema_filter = p.str_opt("schema");
+    let (tables, findings) = {
+        let catalog = session.catalog_of(index)?;
+        let unknown = schema_filter
+            .as_deref()
+            .filter(|want| catalog.schema(want).is_none());
+        if let Some(want) = unknown {
+            return Err(Error::config(format!("no such schema: {want}")));
+        }
+        let mut tables = 0;
+        let mut findings: Vec<serde_json::Value> = Vec::new();
+        for schema in &catalog.schemas {
+            if schema_filter
+                .as_deref()
+                .is_some_and(|want| schema.name != want)
+            {
+                continue;
+            }
+            for table in &schema.tables {
+                if table.kind != TableKind::Table {
+                    continue;
+                }
+                tables += 1;
+                let name = table.key();
+                let has_pk = table.columns.iter().any(|c| c.primary_key)
+                    || table.indexes.iter().any(|i| i.primary);
+                if !has_pk {
+                    findings.push(json!({
+                        "kind": "no_primary_key", "table": name, "column": null,
+                        "detail": format!("{name} has no primary key"),
+                    }));
+                }
+                for fk in &table.foreign_keys {
+                    let covered = table
+                        .indexes
+                        .iter()
+                        .any(|i| i.columns.starts_with(&fk.columns[..]));
+                    if covered {
+                        continue;
+                    }
+                    let column = fk.columns.first().cloned().unwrap_or_default();
+                    let ref_column = fk.ref_columns.first().cloned().unwrap_or_default();
+                    findings.push(json!({
+                        "kind": "fk_unindexed", "table": name, "column": column,
+                        "detail": format!(
+                            "{name}.{column} references {}.{ref_column} but has no leading index",
+                            fk.ref_table
+                        ),
+                    }));
+                }
+                if !has_pk && table.indexes.is_empty() && table.foreign_keys.is_empty() {
+                    findings.push(json!({
+                        "kind": "no_index", "table": name, "column": null,
+                        "detail": format!("{name} has no index"),
+                    }));
+                }
+            }
+        }
+        (tables, findings)
+    };
+    Ok(json!({ "count": findings.len(), "tables": tables, "findings": findings }))
 }
 
 fn dictionary_markdown(catalog: &nook_model::Catalog, schema_filter: Option<&str>) -> String {

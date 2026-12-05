@@ -145,6 +145,9 @@ planned stays readable:
 - ~~Export to DBF (`tools.exportDbf`)~~ — dBASE III beside the reader, every field text, over-wide
   values refused.
 - ~~Print a diagram to PDF (`diagram.exportPdf`)~~ — one A4 landscape page, Latin-1 labels only.
+- ~~Schema analysis (`tools.schemaAnalysis`)~~ — one pass over the cached catalog: tables without a
+  primary key, foreign-key columns without a leading index, and tables with neither a key nor an
+  index. A rowid `INTEGER PRIMARY KEY` is a key, not a missing index.
 
 ## 13. ~~Bind parameters on the write paths~~ — done
 

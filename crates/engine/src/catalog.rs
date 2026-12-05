@@ -1106,7 +1106,8 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
         "Tools",
         "tools.schemaAnalysis",
         "Schema analysis",
-        "not implemented; the structure diff is the closest surface",
+        "tables without a primary key, foreign-key columns without a leading index, tables \
+         without any index",
     ),
 
     (
