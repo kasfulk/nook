@@ -44,8 +44,12 @@ level: routines refuse on SQLite, sequences only exist on PostgreSQL. Catalog in
 triggers/routines/sequences for PostgreSQL (`pg_trigger`/`pg_proc`/`pg_sequences`) and triggers/
 routines for MySQL (`information_schema`); MySQL routine DDL stays empty rather than one `SHOW
 CREATE` round trip per object. The design toolbar gains `+ Trigger` / `+ Function` / `+ Sequence`.
-Still open: a visual editor surface — the commands are parameter-level today, like the rest of the
-command palette.
+The visual surface is in too: `ui.objectEditor` (Design toolbar and control channel) opens one modal
+that lists the connection's triggers / routines / sequences from the catalog cache, shows a selected
+object's stored definition with a typed-name drop, and creates from a form whose preview is built by
+the same `nook_model::ddl` functions the engine runs. A connection whose dialect cannot hold the
+object — SQLite routines and sequences, MySQL sequences, any non-SQL engine — says so in the dialog
+and leaves Create disabled, because a form whose every run fails is a worse answer than a sentence.
 
 ## 5. ~~Job notifications and chaining~~ — done
 
@@ -97,7 +101,7 @@ SQL Server, Redis and MongoDB shipped. SQL Server is a fourth full SQL dialect +
 driver (tiberius over TDS, `Dialect::SqlServer`, T-SQL DDL, `GO` batch splitting,
 `SHOWPLAN_ALL` explain, `IDENTITY_INSERT` wrappers on dump and transfer). Redis
 and MongoDB are non-SQL drivers (`Driver::dialect()` is `Option`): connect,
-catalog browse, read-only grid and a command console (RESP lines on Redis, JSON
+catalog browse, grid edits, a command console (RESP lines on Redis, JSON
 run-command documents on MongoDB), monitor + ACL listing on Redis; every
 SQL-shaped surface refuses with a named `Error::Unsupported`. Parity covers
 `conn.sqlserver`, `conn.redis` and `conn.mongodb` (193/225, 85.8%). Live batteries:

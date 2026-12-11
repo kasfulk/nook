@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use nook_core::{ConnectionConfig, Dialect, DriverKind, Error, Result, Value};
 use nook_model::{
-    Catalog, Column, DbProcess, DbUser, ResultSet, Schema, ServerInfo, Table, TableKind,
+    Catalog, Column, DbProcess, DbUser, ResultSet, RowWrite, Schema, ServerInfo, Table, TableKind,
 };
 use redis::{Connection, RedisResult, Value as RedisValue};
 
@@ -23,6 +23,13 @@ pub struct Redis {
 }
 
 const PREVIEW_BYTES: usize = 200;
+/// Keys a catalog pass looks at to name the hash tables. A full SCAN of a large keyspace would cost
+/// more than listing it is worth; `ponytail:` the first 2,000 keys name up to 50 prefixes, and a
+/// prefix living past them needs `SCAN MATCH` from the console.
+const PREFIX_SCAN_KEYS: usize = 2_000;
+/// Hash tables one catalog may list. A keyspace with a prefix per tenant would otherwise turn the
+/// sidebar into a wall.
+const MAX_HASH_TABLES: usize = 50;
 const SCAN_COUNT: u64 = 1000;
 const PREVIEW_ITEMS: usize = 3;
 
@@ -178,6 +185,51 @@ fn connect(cfg: &ConnectionConfig, database: u8) -> Result<Connection> {
 /// `b;c`. A bare `--` ends argument processing and is not sent: everything after it is
 /// one literal argument each, with no quote or escape processing — the REPL's `--`
 /// terminator for values that would otherwise read as options.
+/// The `hash:<prefix>` grid's columns: one row per hash field.
+const HASH_COLUMNS: [&str; 3] = ["key", "field", "value"];
+
+/// Compare-and-swap for one hash field. `ARGV[2]` is the value the grid read, `ARGV[3]` the new
+/// one, and `ARGV[4]` is `1` when the old value was NULL — a missing field then, which HGET reports
+/// as `false` rather than as an empty string. Redis runs this atomically, so the read the user saw
+/// and the write cannot be split by another client.
+const HASH_CAS: &str = r#"
+local cur = redis.call('HGET', KEYS[1], ARGV[1])
+if ARGV[4] == '1' then
+  if cur ~= false then return 0 end
+else
+  if cur ~= ARGV[2] then return 0 end
+end
+redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
+return 1
+"#;
+
+/// Quote one command argument the way [`tokenize`] reads it back: bare when it has no space or
+/// quote, double-quoted with escapes otherwise. What a preview and a dump script show is what the
+/// console would run.
+fn arg_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\\' || c == '\'')
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for c in arg.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn tokenize(line: &str) -> Result<Vec<String>> {
     let chars: Vec<char> = line.chars().collect();
     let mut out: Vec<String> = Vec::new();
@@ -482,6 +534,33 @@ fn parse_client_line(line: &str, key: &str) -> String {
     String::new()
 }
 
+/// The columns of a `hash:<prefix>` grid: the key and the field together name the row, so the
+/// engine's editability check (a non-empty primary key) turns editing on.
+fn hash_columns() -> Vec<Column> {
+    vec![
+        Column {
+            name: "key".into(),
+            type_name: "text".into(),
+            primary_key: true,
+            ordinal: 1,
+            ..Column::default()
+        },
+        Column {
+            name: "field".into(),
+            type_name: "text".into(),
+            primary_key: true,
+            ordinal: 2,
+            ..Column::default()
+        },
+        Column {
+            name: "value".into(),
+            type_name: "text".into(),
+            ordinal: 3,
+            ..Column::default()
+        },
+    ]
+}
+
 impl Redis {
     pub fn open(cfg: &ConnectionConfig) -> Result<Self> {
         let database = db_index(cfg)?;
@@ -590,6 +669,249 @@ impl Redis {
     fn key_type(&mut self, key: &str) -> Result<String> {
         self.query(&["TYPE", key])
             .map_err(|e| Error::query(describe(&e, Some(&self.cfg))))
+    }
+
+    /// One SCAN page, optionally narrowed by `MATCH`. Returns the next cursor and the batch.
+    fn scan_page(&mut self, cursor: &str, pattern: Option<&str>) -> Result<(String, Vec<String>)> {
+        let mut cmd = redis::cmd("SCAN");
+        cmd.arg(cursor).arg("COUNT").arg(SCAN_COUNT);
+        if let Some(p) = pattern {
+            cmd.arg("MATCH").arg(p);
+        }
+        cmd.query(&mut self.conn)
+            .map_err(|e| Error::query(describe(&e, Some(&self.cfg))))
+    }
+
+    /// The hash prefixes this keyspace shows: every `prefix:` a scanned key carries, sorted, capped.
+    fn hash_prefixes(&mut self) -> Result<Vec<String>> {
+        let mut prefixes: Vec<String> = Vec::new();
+        let mut cursor = "0".to_string();
+        let mut seen = 0usize;
+        loop {
+            let (next, batch) = self.scan_page(&cursor, None)?;
+            seen += batch.len();
+            for key in &batch {
+                if let Some((head, _)) = key.rsplit_once(':') {
+                    let prefix = format!("{head}:");
+                    if prefixes.len() < MAX_HASH_TABLES && !prefixes.contains(&prefix) {
+                        prefixes.push(prefix);
+                    }
+                }
+            }
+            cursor = next;
+            if cursor == "0" || seen >= PREFIX_SCAN_KEYS {
+                break;
+            }
+        }
+        prefixes.sort();
+        Ok(prefixes)
+    }
+
+    /// The `hash:<prefix>` table's rows: one per hash field, keyed by the key and the field.
+    fn hash_rows(&mut self, prefix: &str, limit: usize, offset: usize) -> Result<ResultSet> {
+        let started = Instant::now();
+        let limit = limit.max(1);
+        let want = offset.saturating_add(limit).saturating_add(1);
+        let pattern = format!("{prefix}*");
+        let mut all: Vec<Vec<Value>> = Vec::new();
+        let mut cursor = "0".to_string();
+        'scan: loop {
+            let (next, batch) = self.scan_page(&cursor, Some(&pattern))?;
+            for key in batch {
+                if all.len() >= want {
+                    break 'scan;
+                }
+                if self.key_type(&key)? != "hash" {
+                    continue;
+                }
+                let pairs: Vec<(String, String)> = self
+                    .query(&["HGETALL", key.as_str()])
+                    .map_err(|e| Error::query(describe(&e, Some(&self.cfg))))?;
+                for (field, value) in pairs {
+                    all.push(vec![
+                        Value::Text(key.clone()),
+                        Value::Text(field),
+                        Value::Text(value),
+                    ]);
+                    if all.len() >= want {
+                        break;
+                    }
+                }
+            }
+            if next == "0" {
+                break;
+            }
+            cursor = next;
+        }
+        let truncated = all.len() > offset + limit;
+        let rows: Vec<Vec<Value>> = all.into_iter().skip(offset).take(limit).collect();
+        Ok(ResultSet {
+            columns: HASH_COLUMNS.iter().map(|c| (*c).to_string()).collect(),
+            column_types: vec!["text".into(), "text".into(), "text".into()],
+            rows,
+            affected: 0,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            truncated,
+            ..ResultSet::default()
+        })
+    }
+
+    /// Total hash fields behind one prefix, bounded by the keys scanned.
+    fn hash_count(&mut self, prefix: &str) -> Result<u64> {
+        let pattern = format!("{prefix}*");
+        let mut total: u64 = 0;
+        let mut cursor = "0".to_string();
+        loop {
+            let (next, batch) = self.scan_page(&cursor, Some(&pattern))?;
+            for key in batch {
+                if self.key_type(&key)? != "hash" {
+                    continue;
+                }
+                let len: i64 = self
+                    .query(&["HLEN", key.as_str()])
+                    .map_err(|e| Error::query(describe(&e, Some(&self.cfg))))?;
+                total = total.saturating_add(len.max(0) as u64);
+            }
+            if next == "0" {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(total)
+    }
+
+    /// The key and field a hash write names, from its primary-key cells.
+    fn hash_identity(write: &RowWrite, pk: &[(String, Value)]) -> Result<(String, String)> {
+        let cell = |name: &str| pk.iter().find(|(c, _)| c == name).map(|(_, v)| v.as_text());
+        let key = cell("key").ok_or_else(|| {
+            Error::config(format!(
+                "a hash write needs the key and field that name its row, got {}",
+                write.key_label()
+            ))
+        })?;
+        let field = cell("field").ok_or_else(|| {
+            Error::config(format!(
+                "a hash write needs the key and field that name its row, got {}",
+                write.key_label()
+            ))
+        })?;
+        Ok((key, field))
+    }
+
+    /// Every write is checked against the profile first: `run` carries that guard, and this path
+    /// bypasses it, so without the check a read-only profile would write through the grid.
+    fn native_write_guard(&self) -> Result<()> {
+        if self.cfg.read_only {
+            return Err(Error::query(
+                "read-only profile: only read commands are allowed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// One `HSET` that only lands when the field still holds the value the grid read.
+    fn apply_set(
+        &mut self,
+        write: &RowWrite,
+        pk: &[(String, Value)],
+        changes: &[(String, Value)],
+        old: &[(String, Value)],
+    ) -> Result<u64> {
+        let (key, field) = Self::hash_identity(write, pk)?;
+        let (column, value) = changes
+            .first()
+            .ok_or_else(|| Error::config("a cell edit carries the column and the value it sets"))?;
+        if column != "value" {
+            return Err(Error::unsupported(
+                "a hash field's key and name are its identity; only its value is editable",
+            ));
+        }
+        let before = old.first().map(|(_, v)| v.clone()).unwrap_or(Value::Null);
+        let null_flag = if before.is_null() { "1" } else { "0" };
+        let args = vec![
+            "EVAL".to_string(),
+            HASH_CAS.to_string(),
+            "1".to_string(),
+            key,
+            field,
+            before.as_text(),
+            value.as_text(),
+            null_flag.to_string(),
+        ];
+        let reply = self
+            .query_raw(&args)
+            .map_err(|e| Error::query(describe(&e, Some(&self.cfg))))?;
+        let touched: i64 = redis::from_redis_value(reply)
+            .map_err(|e| Error::query(format!("EVAL reply was not an integer: {e}")))?;
+        Ok(touched.max(0) as u64)
+    }
+
+    /// `HSETNX`, so an insert over an existing field is refused rather than silently overwriting it.
+    fn apply_insert(&mut self, write: &RowWrite, row: &[(String, Value)]) -> Result<u64> {
+        let cells: Vec<(String, Value)> = row
+            .iter()
+            .filter(|(c, _)| c == "key" || c == "field" || c == "value")
+            .cloned()
+            .collect();
+        let (key, field) = Self::hash_identity(write, &cells)?;
+        let value = cells
+            .iter()
+            .find(|(c, _)| c == "value")
+            .map(|(_, v)| v.as_text())
+            .unwrap_or_default();
+        let touched: i64 = self
+            .query(&["HSETNX", key.as_str(), field.as_str(), value.as_str()])
+            .map_err(|e| Error::query(describe(&e, Some(&self.cfg))))?;
+        if touched == 0 {
+            return Err(Error::query(format!(
+                "hash field {key} {field} already exists; reload the tab and edit that row instead"
+            )));
+        }
+        Ok(touched.max(0) as u64)
+    }
+
+    fn apply_delete(&mut self, write: &RowWrite, pk: &[(String, Value)]) -> Result<u64> {
+        let (key, field) = Self::hash_identity(write, pk)?;
+        let touched: i64 = self
+            .query(&["HDEL", key.as_str(), field.as_str()])
+            .map_err(|e| Error::query(describe(&e, Some(&self.cfg))))?;
+        Ok(touched.max(0) as u64)
+    }
+
+    /// `HSET` lines for every hash behind the prefix: one per key, all its fields at once.
+    fn dump_hash(&mut self, prefix: &str) -> Result<String> {
+        let pattern = format!("{prefix}*");
+        let mut out = String::new();
+        let mut cursor = "0".to_string();
+        loop {
+            let (next, batch) = self.scan_page(&cursor, Some(&pattern))?;
+            for key in batch {
+                if self.key_type(&key)? != "hash" {
+                    continue;
+                }
+                let mut pairs: Vec<(String, String)> = self
+                    .query(&["HGETALL", key.as_str()])
+                    .map_err(|e| Error::query(describe(&e, Some(&self.cfg))))?;
+                if pairs.is_empty() {
+                    continue;
+                }
+                pairs.sort();
+                out.push_str("HSET ");
+                out.push_str(&arg_quote(&key));
+                for (field, value) in pairs {
+                    out.push(' ');
+                    out.push_str(&arg_quote(&field));
+                    out.push(' ');
+                    out.push_str(&arg_quote(&value));
+                }
+                out.push('\n');
+            }
+            if next == "0" {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(out)
     }
 
     fn key_ttl(&mut self, key: &str) -> Result<i64> {
@@ -731,6 +1053,74 @@ impl Driver for Redis {
         Ok(last)
     }
 
+    fn apply_rows(&mut self, plan: &[RowWrite]) -> Result<Vec<u64>> {
+        self.native_write_guard()?;
+        let mut touched = Vec::with_capacity(plan.len());
+        for write in plan {
+            let n = match write {
+                RowWrite::Set {
+                    pk, changes, old, ..
+                } => self.apply_set(write, pk, changes, old)?,
+                RowWrite::Insert { row, .. } => self.apply_insert(write, row)?,
+                RowWrite::Delete { pk, .. } => self.apply_delete(write, pk)?,
+            };
+            touched.push(n);
+        }
+        Ok(touched)
+    }
+
+    fn preview_rows(&self, plan: &[RowWrite]) -> Vec<String> {
+        plan.iter()
+            .filter_map(|write| match write {
+                RowWrite::Set { pk, changes, .. } => {
+                    let (key, field) = Self::hash_identity(write, pk).ok()?;
+                    let (column, value) = changes.first()?;
+                    // A column other than `value` is refused at apply; the pending list still has
+                    // to say what was asked for rather than show a command that will not run.
+                    Some(if column == "value" {
+                        format!(
+                            "HSET {} {} {}",
+                            arg_quote(&key),
+                            arg_quote(&field),
+                            arg_quote(&value.as_text())
+                        )
+                    } else {
+                        format!(
+                            "REMARK a hash field's name and key are its identity, not its {column}"
+                        )
+                    })
+                }
+                RowWrite::Insert { row, .. } => {
+                    let (key, field) = Self::hash_identity(write, row).ok()?;
+                    let value = row
+                        .iter()
+                        .find(|(c, _)| c == "value")
+                        .map(|(_, v)| v.as_text())
+                        .unwrap_or_default();
+                    Some(format!(
+                        "HSETNX {} {} {}",
+                        arg_quote(&key),
+                        arg_quote(&field),
+                        arg_quote(&value)
+                    ))
+                }
+                RowWrite::Delete { pk, .. } => {
+                    let (key, field) = Self::hash_identity(write, pk).ok()?;
+                    Some(format!("HDEL {} {}", arg_quote(&key), arg_quote(&field)))
+                }
+            })
+            .collect()
+    }
+
+    fn dump_rows(&mut self, _schema: Option<&str>, table: &str) -> Result<String> {
+        match table.strip_prefix("hash:") {
+            Some(prefix) => self.dump_hash(prefix),
+            None => Err(Error::unsupported(format!(
+                "Redis has no values to dump for '{table}'; dump a hash:<prefix> table"
+            ))),
+        }
+    }
+
     fn catalog(&mut self) -> Result<Catalog> {
         let keyspace_text: String = self
             .query(&["INFO", "keyspace"])
@@ -785,20 +1175,30 @@ impl Driver for Redis {
                 ..Column::default()
             },
         ];
+        let mut tables = vec![Table {
+            schema: Some(self.db_label()),
+            name: "keys".into(),
+            kind: TableKind::Table,
+            columns,
+            row_estimate: Some(estimate),
+            ..Table::default()
+        }];
+        for prefix in self.hash_prefixes()? {
+            tables.push(Table {
+                schema: Some(self.db_label()),
+                name: format!("hash:{prefix}"),
+                kind: TableKind::Table,
+                columns: hash_columns(),
+                ..Table::default()
+            });
+        }
         Ok(Catalog {
             driver,
             database: Some(self.db_label()),
             databases: Vec::new(),
             schemas: vec![Schema {
                 name: self.db_label(),
-                tables: vec![Table {
-                    schema: Some(self.db_label()),
-                    name: "keys".into(),
-                    kind: TableKind::Table,
-                    columns,
-                    row_estimate: Some(estimate),
-                    ..Table::default()
-                }],
+                tables,
                 ..Schema::default()
             }],
             fetched_ms: 0,
@@ -814,9 +1214,19 @@ impl Driver for Redis {
         order_by: Option<&str>,
         filter: Option<&str>,
     ) -> Result<ResultSet> {
+        if let Some(prefix) = table.strip_prefix("hash:") {
+            if order_by.is_some_and(|o| !o.trim().is_empty())
+                || filter.is_some_and(|f| !f.trim().is_empty())
+            {
+                return Err(Error::unsupported(
+                    "scan order is the server's; filter from the console with SCAN MATCH",
+                ));
+            }
+            return self.hash_rows(prefix, limit, offset);
+        }
         if table != "keys" {
             return Err(Error::unsupported(format!(
-                "Redis has no table '{table}'; the keys table is the only grid"
+                "Redis has no table '{table}'; the keys table and its hash:<prefix> tables are the only grids"
             )));
         }
         if order_by.is_some_and(|o| !o.trim().is_empty()) {
@@ -872,6 +1282,9 @@ impl Driver for Redis {
     }
 
     fn count_rows(&mut self, _schema: Option<&str>, table: &str) -> Result<u64> {
+        if let Some(prefix) = table.strip_prefix("hash:") {
+            return self.hash_count(prefix);
+        }
         if table != "keys" {
             return Err(Error::unsupported(format!(
                 "Redis has no table '{table}'; the keys table is the only grid"
@@ -1115,6 +1528,27 @@ impl Driver for Redis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_arguments_read_back_as_themselves() {
+        // What a preview shows and a dump writes must be a line the console would run: the quoting
+        // helper and the tokenizer are two halves of one round trip.
+        for arg in [
+            "plain",
+            "two words",
+            "it's fine",
+            "a \"quoted\" word",
+            "back\\slash",
+            "",
+            "tab\there",
+        ] {
+            let line = format!("SET {} {}", arg_quote("key"), arg_quote(arg));
+            let args = tokenize(&line).expect("quoted line tokenizes");
+            assert_eq!(args[0], "SET");
+            assert_eq!(args[1], "key");
+            assert_eq!(args[2], arg, "round trip of {arg:?} through {line:?}");
+        }
+    }
 
     #[test]
     fn tokenizer_quotes_escapes_and_semicolons() {

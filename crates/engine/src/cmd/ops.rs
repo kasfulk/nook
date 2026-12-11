@@ -44,7 +44,7 @@ pub fn commands() -> Vec<CommandSpec> {
             .help("Two passes with conflict rules deciding. Dry run by default; confirm:true to apply. A row changed on both sides is reported, never silently overwritten."),
         CommandSpec::new("backup.dump", "Backup", "Backup", dump)
             .params(r#"{"conn":"local","path":"~/backups/shop.sql","schema_only":false}"#)
-            .help("SQLite writes a portable .sql script; Postgres and MySQL use pg_dump/mysqldump."),
+            .help("SQLite writes a portable .sql script; Postgres and MySQL use pg_dump/mysqldump; Redis and MongoDB write the commands that recreate their rows (RESP lines / insertMany)."),
         CommandSpec::new("backup.compression", "Compressed backups", "Backup", backup_compressed)
             .params(r#"{"conn":"local","path":"~/backups/shop.sql","compress":true}"#)
             .help("A dump piped through gzip, so the file is a normal .gz every other tool reads."),
@@ -272,8 +272,7 @@ fn transfer_mapping(_session: &mut Session, p: &Params) -> Result<serde_json::Va
     let rows = p.get("map").and_then(|v| v.as_array()).ok_or_else(|| {
         Error::config("pass \"map\": [{\"source\":\"mail\",\"target\":\"email\"}]")
     })?;
-    let mut entries = Vec::with_capacity(rows.len());
-    let mut seen_targets: Vec<String> = Vec::new();
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
         let source = row
             .get("source")
@@ -288,15 +287,15 @@ fn transfer_mapping(_session: &mut Session, p: &Params) -> Result<serde_json::Va
                 "map[{i}] has an empty source or target"
             )));
         }
-        if seen_targets.iter().any(|t| t == target) {
-            // Two sources into one target is not a mapping, it is a race for the column.
-            return Err(Error::config(format!(
-                "two sources map to '{target}'; a column takes one source"
-            )));
-        }
-        seen_targets.push(target.to_string());
-        entries.push(format!("{}={}", source.trim(), target.trim()));
+        pairs.push((source.trim().to_string(), target.trim().to_string()));
     }
+    // The same rule the import wizard applies, so the editor's rows and the wizard cannot disagree.
+    if let Some(target) = super::tools::duplicate_target(&pairs) {
+        return Err(Error::config(format!(
+            "two sources map to '{target}'; a column takes one source"
+        )));
+    }
+    let entries: Vec<String> = pairs.iter().map(|(s, t)| format!("{s}={t}")).collect();
     Ok(json!({
         "columnMapping": entries,
         "count": entries.len(),
@@ -668,6 +667,76 @@ fn dump(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let tables = tables_of(p);
     let schema_only = p.bool_opt("schema_only", false);
     let cfg = session.conns[index].cfg.clone();
+
+    // A command-speaking engine has no schema to dump, so each table becomes the commands that
+    // recreate its rows: RESP for Redis, an `insertMany` document for MongoDB. Built from the
+    // engine's own values, never from the grid's rendered cells.
+    let native = session.conns[index]
+        .driver
+        .as_ref()
+        .map(|d| d.dialect().is_none())
+        .unwrap_or(false);
+    if native {
+        let explicit = !p.list("tables").is_empty();
+        let catalog = session.catalog_of(index)?.clone();
+        let script = {
+            let driver = session.driver_for(index)?;
+            let mut out = String::new();
+            let mut dumped = 0usize;
+            if explicit {
+                for spec in tables_of(p) {
+                    let target = crate::TableRef::parse(&spec);
+                    out.push_str(&driver.dump_rows(target.schema.as_deref(), &target.table)?);
+                    dumped += 1;
+                }
+            } else {
+                for table in catalog
+                    .schemas
+                    .iter()
+                    .flat_map(|schema| schema.tables.iter())
+                {
+                    // The Redis `keys` table is metadata: its rows are not values to replay.
+                    if kind == DriverKind::Redis && !table.name.starts_with("hash:") {
+                        continue;
+                    }
+                    out.push_str(&driver.dump_rows(table.schema.as_deref(), &table.name)?);
+                    dumped += 1;
+                }
+            }
+            if dumped == 0 {
+                return Err(Error::config(
+                    "nothing to dump: name a table, or create one to dump",
+                ));
+            }
+            out
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| Error::io(format!("create {}: {e}", parent.display())))?;
+        }
+        std::fs::write(&path, &script)
+            .map_err(|e| Error::io(format!("write {}: {e}", path.display())))?;
+        let filters = backup_filters(p, &session.home)?;
+        let final_path = if filters.is_empty() {
+            path.clone()
+        } else {
+            backup::apply_filters(&path, &filters)?
+        };
+        let bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+        session.log(
+            Level::Success,
+            format!("backup written: {}", final_path.display()),
+        );
+        return Ok(json!({
+            "path": final_path.to_string_lossy(),
+            "bytes": bytes,
+            "engine": format!("{} command script", kind.label()),
+            "compressed": filters.compress,
+            "encrypted": filters.encrypt.clone(),
+            "kept": filters.keep_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
+            "restorable": false,
+        }));
+    }
 
     if matches!(kind, DriverKind::Sqlite | DriverKind::SqlServer) {
         let catalog = session.catalog_of(index)?.clone();
@@ -1219,7 +1288,7 @@ fn job_export(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
 
 /// Remove any key whose name says it holds a credential, recording what was removed so the answer
 /// can name it instead of silently changing the job.
-fn strip_secrets(value: &mut serde_json::Value, stripped: &mut Vec<String>) {
+pub(crate) fn strip_secrets(value: &mut serde_json::Value, stripped: &mut Vec<String>) {
     match value {
         serde_json::Value::Object(map) => {
             let keys: Vec<String> = map.keys().cloned().collect();

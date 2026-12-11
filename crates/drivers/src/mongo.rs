@@ -6,14 +6,15 @@
 //! → schemas, `listCollections` → tables, with columns sampled from the first 20 documents per
 //! collection. Everything SQL-shaped refuses through the trait's `dialect() == None` defaults.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+use bson::oid::ObjectId;
 use bson::{doc, Bson, Document};
 use mongodb::options::{ClientOptions, Credential, FindOptions, ServerAddress, Tls, TlsOptions};
 use mongodb::Client;
 use nook_core::{ConnectionConfig, Dialect, DriverKind, Error, Result, SslMode, Value};
-use nook_model::{Catalog, Column, ResultSet, Schema, ServerInfo, Table, TableKind};
+use nook_model::{Catalog, Column, ResultSet, RowWrite, Schema, ServerInfo, Table, TableKind};
 
 use crate::asyncrt::AsyncRt;
 use crate::Driver;
@@ -23,7 +24,21 @@ pub struct Mongo {
     rt: AsyncRt,
     client: Client,
     database: String,
+    /// The raw documents behind the rows the grid holds, keyed by `<collection>|<_id>`.
+    ///
+    /// A grid cell carries `_id` as text, and the apply needs the typed value the server holds — an
+    /// ObjectId is not its hex spelling. Keeping the fetched documents is the smallest honest way
+    /// across: the edit names its row by what the page showed, and the write uses what the server
+    /// stored. `ponytail:` the map is capped and cleared whole on overflow; a tab whose page fell
+    /// out of it is refused with "reload the tab" rather than written by guesswork.
+    rows: HashMap<String, Document>,
 }
+
+/// Documents remembered for compare-and-swap writes. A page is at most a few thousand rows; the cap
+/// exists so several tabs on several collections cannot grow this without bound.
+const REMEMBERED_DOCS: usize = 8_192;
+/// Documents one dump walks. The same ceiling a grid read has, named where a backup can see it.
+const DUMP_DOCS: i64 = 50_000;
 
 const SAMPLE_LIMIT: i64 = 20;
 const HIDDEN_DATABASES: &[&str] = &["admin", "config", "local"];
@@ -200,6 +215,107 @@ fn bson_to_json(bson: &Bson) -> serde_json::Value {
     }
 }
 
+/// BSON for one edited cell. The document the grid read is the template where it has a value, so a
+/// field the server stored as `Int32` stays `Int32` and a date stays a date: the grid speaks in
+/// display text, and writing that text back as a string would change the document's shape.
+fn value_to_bson(value: &Value, like: Option<&Bson>) -> Bson {
+    if let Some(old) = like {
+        match (value, old) {
+            (Value::Int(n), Bson::Int32(_)) => {
+                if let Ok(i) = i32::try_from(*n) {
+                    return Bson::Int32(i);
+                }
+            }
+            (Value::Int(n), Bson::Double(_)) => return Bson::Double(*n as f64),
+            (Value::Float(f), Bson::Int32(_) | Bson::Int64(_)) => {
+                return Bson::Double(*f);
+            }
+            (Value::Timestamp(s) | Value::Date(s), Bson::DateTime(_)) => {
+                if let Ok(parsed) = bson::DateTime::parse_rfc3339_str(s) {
+                    return Bson::DateTime(parsed);
+                }
+            }
+            _ => {}
+        }
+    }
+    match value {
+        Value::Null => Bson::Null,
+        Value::Int(n) => Bson::Int64(*n),
+        Value::UInt(n) => i64::try_from(*n)
+            .map(Bson::Int64)
+            .unwrap_or(Bson::Double(*n as f64)),
+        Value::Float(f) => Bson::Double(*f),
+        Value::Text(s) | Value::Date(s) | Value::Time(s) | Value::Timestamp(s) => {
+            // Only a date cell coerces into a date: editing a *string* field whose text happens
+            // to parse as RFC3339 must stay a string, or a plain edit changes the document's shape.
+            match bson::DateTime::parse_rfc3339_str(s) {
+                Ok(parsed) if matches!(like, Some(Bson::DateTime(_))) => Bson::DateTime(parsed),
+                _ => Bson::String(s.clone()),
+            }
+        }
+        Value::Bool(b) => Bson::Boolean(*b),
+        Value::Bytes(b) => Bson::Binary(bson::Binary {
+            subtype: bson::spec::BinarySubtype::Generic,
+            bytes: b.clone(),
+        }),
+        Value::Json(text) => serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|json| bson::to_bson(&json).ok())
+            .unwrap_or_else(|| Bson::String(text.clone())),
+    }
+}
+
+/// One BSON value as extended JSON, the form a dump replays: `{"$oid": …}` keeps an ObjectId an
+/// ObjectId, where the grid's display text would replay as a string.
+fn ejson(bson: &Bson) -> String {
+    match bson {
+        Bson::Double(f) => f
+            .is_finite()
+            .then(|| serde_json::Number::from_f64(*f))
+            .flatten()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "null".into()),
+        Bson::String(s) => serde_json::to_string(s).unwrap_or_default(),
+        Bson::Boolean(b) => b.to_string(),
+        Bson::Int32(i) => i.to_string(),
+        Bson::Int64(i) => i.to_string(),
+        Bson::Null => "null".into(),
+        Bson::ObjectId(oid) => format!("{{\"$oid\":\"{oid}\"}}"),
+        Bson::DateTime(dt) => format!(
+            "{{\"$date\":\"{}\"}}",
+            dt.try_to_rfc3339_string()
+                .unwrap_or_else(|_| dt.to_string())
+        ),
+        Bson::Decimal128(d) => format!("{{\"$numberDecimal\":\"{d}\"}}"),
+        Bson::Binary(bin) => format!(
+            "{{\"$binary\":{{\"base64\":\"{}\",\"subType\":\"{:02x}\"}}}}",
+            base64_encode(&bin.bytes),
+            u8::from(bin.subtype)
+        ),
+        Bson::Document(doc) => ejson_doc(doc),
+        Bson::Array(items) => format!(
+            "[{}]",
+            items.iter().map(ejson).collect::<Vec<_>>().join(",")
+        ),
+        other => serde_json::to_string(&other.to_string()).unwrap_or_default(),
+    }
+}
+
+/// One document as an extended-JSON object, keys quoted the JSON way.
+fn ejson_doc(doc: &Document) -> String {
+    let mut out = String::from("{");
+    for (i, (key, value)) in doc.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&serde_json::to_string(key).unwrap_or_default());
+        out.push(':');
+        out.push_str(&ejson(value));
+    }
+    out.push('}');
+    out
+}
+
 fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -373,6 +489,7 @@ impl Mongo {
             cfg: cfg.clone(),
             rt,
             client,
+            rows: HashMap::new(),
             database: if cfg.database.is_empty() {
                 "test".to_string()
             } else {
@@ -417,6 +534,175 @@ impl Mongo {
         self.rt
             .block_on(async move { client.list_database_names().await })
             .map_err(|e| Error::query(describe(&e)))
+    }
+
+    /// Keep the documents behind a page, so an apply can name its row by the typed `_id`.
+    fn remember(&mut self, collection: &str, docs: &[Document]) {
+        if self.rows.len() + docs.len() > REMEMBERED_DOCS {
+            self.rows.clear();
+        }
+        for doc in docs {
+            if let Some(id) = doc.get("_id") {
+                let key = format!("{collection}|{}", bson_to_value(id).display());
+                self.rows.insert(key, doc.clone());
+            }
+        }
+    }
+
+    /// The document a write names, or a refusal naming the row: a page that has moved under the tab
+    /// must not be written by guesswork.
+    fn raw_row(&self, write: &RowWrite, pk: &[(String, Value)]) -> Result<Document> {
+        let id = pk
+            .iter()
+            .find(|(c, _)| c == "_id")
+            .map(|(_, v)| v.clone())
+            .ok_or_else(|| {
+                Error::config(format!(
+                    "a MongoDB write needs the document's _id; this one names {}",
+                    write.key_label()
+                ))
+            })?;
+        let key = format!("{}|{}", write.table(), id.display());
+        self.rows.get(&key).cloned().ok_or_else(|| {
+            Error::config(format!(
+                "the row {} is no longer the one this tab read — reload the tab and edit again",
+                write.key_label()
+            ))
+        })
+    }
+
+    /// One run-command reply's affected count, and a refusal when the server reported write errors
+    /// in a reply that still says `ok: 1`.
+    fn write_reply(reply: &Document) -> Result<u64> {
+        if let Ok(errors) = reply.get_array("writeErrors") {
+            if let Some(first) = errors.first() {
+                let message = first
+                    .as_document()
+                    .and_then(|d| d.get_str("errmsg").ok())
+                    .unwrap_or("the server refused the write")
+                    .to_string();
+                return Err(Error::query(format!(
+                    "MongoDB refused the write: {message}"
+                )));
+            }
+        }
+        Ok(match reply.get("n") {
+            Some(Bson::Int32(n)) => (*n).max(0) as u64,
+            Some(Bson::Int64(n)) => (*n).max(0) as u64,
+            Some(Bson::Double(n)) => (*n).max(0.0) as u64,
+            _ => 0,
+        })
+    }
+
+    /// Read a collection's documents whole, for a dump: never through the grid's rendered cells.
+    fn find_all(&mut self, collection: &str, limit: i64) -> Result<Vec<Document>> {
+        let db = self.client.database(&self.database);
+        let coll = db.collection::<Document>(collection);
+        let mut options = FindOptions::default();
+        options.limit = Some(limit);
+        self.rt
+            .block_on(async move {
+                let mut cursor = coll.find(Document::new()).with_options(options).await?;
+                let mut docs = Vec::new();
+                while cursor.advance().await? {
+                    docs.push(cursor.deserialize_current()?);
+                }
+                Ok::<Vec<Document>, mongodb::error::Error>(docs)
+            })
+            .map_err(|e| Error::query(describe(&e)))
+    }
+
+    fn apply_set(
+        &mut self,
+        write: &RowWrite,
+        pk: &[(String, Value)],
+        changes: &[(String, Value)],
+        old: &[(String, Value)],
+    ) -> Result<u64> {
+        let (column, new) = changes
+            .first()
+            .ok_or_else(|| Error::config("a cell edit carries the column and the value it sets"))?;
+        if column == "_id" {
+            return Err(Error::unsupported(
+                "a document's _id is its identity and cannot be edited",
+            ));
+        }
+        let raw = self.raw_row(write, pk)?;
+        let id = raw.get("_id").cloned().unwrap_or(Bson::Null);
+        let mut query = Document::new();
+        query.insert("_id", id);
+        // The value the grid read goes into the filter, so the write lands only on the document the
+        // user was looking at — the server does the comparison, not this process. It comes from the
+        // edit, never from a re-read: re-reading here compares the server against itself, and the
+        // compare-and-swap would never fire on a value that moved under the tab.
+        let before = old
+            .iter()
+            .find(|(changed, _)| changed == column)
+            .map(|(_, value)| value.clone())
+            .ok_or_else(|| {
+                Error::config(format!(
+                    "the edit did not carry the {column} value it replaces"
+                ))
+            })?;
+        query.insert(
+            column.clone(),
+            value_to_bson(&before, raw.get(column.as_str())),
+        );
+        let mut set = Document::new();
+        set.insert(column.clone(), value_to_bson(new, raw.get(column.as_str())));
+        let mut update = Document::new();
+        update.insert("$set", set);
+        let mut statement = Document::new();
+        statement.insert("q", query);
+        statement.insert("u", update);
+        statement.insert("multi", false);
+        let mut command = Document::new();
+        command.insert("update", write.table().to_string());
+        command.insert("updates", vec![statement]);
+        let reply = self.run_command_raw(command)?;
+        Self::write_reply(&reply)
+    }
+
+    fn apply_insert(&mut self, write: &RowWrite, row: &[(String, Value)]) -> Result<u64> {
+        let mut document = Document::new();
+        for (column, value) in row {
+            if column == "_id" && value.is_null() {
+                continue;
+            }
+            if column == "_id" {
+                // A new document's `_id` is an ObjectId by default; a grid cell can only carry the
+                // hex spelling, so parse it back rather than storing a string where every other
+                // document has an ObjectId.
+                let typed = match value {
+                    Value::Text(text) => ObjectId::parse_str(text.trim())
+                        .map(Bson::ObjectId)
+                        .unwrap_or_else(|_| value_to_bson(value, None)),
+                    other => value_to_bson(other, None),
+                };
+                document.insert(column.clone(), typed);
+                continue;
+            }
+            document.insert(column.clone(), value_to_bson(value, None));
+        }
+        let mut command = Document::new();
+        command.insert("insert", write.table().to_string());
+        command.insert("documents", vec![document]);
+        let reply = self.run_command_raw(command)?;
+        Self::write_reply(&reply)
+    }
+
+    fn apply_delete(&mut self, write: &RowWrite, pk: &[(String, Value)]) -> Result<u64> {
+        let raw = self.raw_row(write, pk)?;
+        let mut query = Document::new();
+        query.insert("_id", raw.get("_id").cloned().unwrap_or(Bson::Null));
+        let mut statement = Document::new();
+        statement.insert("q", query);
+        statement.insert("limit", 1);
+        let mut command = Document::new();
+        command.insert("delete", write.table().to_string());
+        command.insert("deletes", vec![statement]);
+        let reply = self.run_command_raw(command)?;
+        Self::write_reply(&reply)
     }
 
     fn sample_documents(&mut self, collection: &str, limit: i64) -> Result<Vec<Document>> {
@@ -497,6 +783,107 @@ impl Driver for Mongo {
             last.truncated = true;
         }
         Ok(last)
+    }
+
+    fn apply_rows(&mut self, plan: &[RowWrite]) -> Result<Vec<u64>> {
+        if self.cfg.read_only {
+            return Err(Error::query(
+                "read-only profile: only read commands are allowed",
+            ));
+        }
+        let mut touched = Vec::with_capacity(plan.len());
+        for write in plan {
+            let n = match write {
+                RowWrite::Set {
+                    pk, changes, old, ..
+                } => self.apply_set(write, pk, changes, old)?,
+                RowWrite::Insert { row, .. } => self.apply_insert(write, row)?,
+                RowWrite::Delete { pk, .. } => self.apply_delete(write, pk)?,
+            };
+            touched.push(n);
+        }
+        Ok(touched)
+    }
+
+    fn preview_rows(&self, plan: &[RowWrite]) -> Vec<String> {
+        plan.iter()
+            .map(|write| {
+                let table = write.table();
+                match write {
+                    RowWrite::Set { pk, changes, .. } => {
+                        let query = self
+                            .raw_row(write, pk)
+                            .map(|raw| {
+                                let mut query = Document::new();
+                                query.insert(
+                                    "_id",
+                                    raw.get("_id").cloned().unwrap_or(Bson::Null),
+                                );
+                                if let Some((column, _)) = changes.first() {
+                                    if let Some(old) = raw.get(column.as_str()) {
+                                        query.insert(column.clone(), old.clone());
+                                    }
+                                }
+                                ejson_doc(&query)
+                            })
+                            .unwrap_or_else(|_| format!("{{{}}}", write.key_label()));
+                        let (column, value) = changes
+                            .first()
+                            .cloned()
+                            .unwrap_or(("?".into(), Value::Null));
+                        format!(
+                            "db.getCollection({}).updateOne({query}, {{\"$set\": {{\"{column}\": {}}}}});",
+                            serde_json::to_string(table).unwrap_or_default(),
+                            ejson(&value_to_bson(&value, None))
+                        )
+                    }
+                    RowWrite::Insert { row, .. } => {
+                        let mut document = Document::new();
+                        for (column, value) in row {
+                            document.insert(column.clone(), value_to_bson(value, None));
+                        }
+                        format!(
+                            "db.getCollection({}).insertOne({});",
+                            serde_json::to_string(table).unwrap_or_default(),
+                            ejson_doc(&document)
+                        )
+                    }
+                    RowWrite::Delete { pk, .. } => {
+                        let query = self
+                            .raw_row(write, pk)
+                            .map(|raw| {
+                                let mut query = Document::new();
+                                query.insert(
+                                    "_id",
+                                    raw.get("_id").cloned().unwrap_or(Bson::Null),
+                                );
+                                ejson_doc(&query)
+                            })
+                            .unwrap_or_else(|_| format!("{{{}}}", write.key_label()));
+                        format!(
+                            "db.getCollection({}).deleteOne({query});",
+                            serde_json::to_string(table).unwrap_or_default()
+                        )
+                    }
+                }
+            })
+            .collect()
+    }
+
+    fn dump_rows(&mut self, _schema: Option<&str>, table: &str) -> Result<String> {
+        let docs = self.find_all(table, DUMP_DOCS)?;
+        if docs.is_empty() {
+            return Ok(format!(
+                "// {} is empty\n",
+                serde_json::to_string(table).unwrap_or_default()
+            ));
+        }
+        let body = docs.iter().map(ejson_doc).collect::<Vec<_>>().join(",\n  ");
+        Ok(format!(
+            "// {} document(s)\ndb.getCollection({}).insertMany([\n  {body}\n]);\n",
+            docs.len(),
+            serde_json::to_string(table).unwrap_or_default()
+        ))
     }
 
     fn catalog(&mut self) -> Result<Catalog> {
@@ -644,6 +1031,7 @@ impl Driver for Mongo {
             .map_err(|e| Error::query(describe(&e)))?;
         let truncated = docs.len() > limit;
         let docs: Vec<Document> = docs.into_iter().take(limit).collect();
+        self.remember(table, &docs);
         let cols = sample_columns(&docs);
         let columns: Vec<String> = cols.iter().map(|(k, _)| k.clone()).collect();
         let column_types: Vec<String> = cols.iter().map(|(_, t)| t.to_string()).collect();
@@ -720,6 +1108,53 @@ mod tests {
     use std::collections::HashSet;
 
     use bson::doc;
+
+    #[test]
+    fn a_dumped_object_id_stays_an_object_id() {
+        // The grid shows an ObjectId as its hex text; a dump that wrote that text back would replay
+        // as a string and the document would not be the same one. Extended JSON is the difference.
+        let oid = ObjectId::parse_str("507f1f77bcf86cd799439011").expect("oid parses");
+        let script = ejson(&Bson::ObjectId(oid));
+        assert!(
+            script.contains("\"$oid\""),
+            "EJSON keeps the type: {script}"
+        );
+        assert!(script.contains("507f1f77bcf86cd799439011"));
+        let round = bson::from_bson::<Document>(Bson::Document(doc! {
+            "id": Bson::ObjectId(oid),
+        }))
+        .expect("document builds");
+        assert!(ejson_doc(&round).contains("$oid"));
+    }
+
+    #[test]
+    fn an_edited_cell_keeps_the_type_the_document_had() {
+        // The grid speaks display text; writing `7` back as an Int64 where the server held an Int32
+        // would change the document's shape without the user asking.
+        assert_eq!(
+            value_to_bson(&Value::Int(7), Some(&Bson::Int32(1))),
+            Bson::Int32(7)
+        );
+        assert_eq!(value_to_bson(&Value::Int(7), None), Bson::Int64(7));
+        assert_eq!(
+            value_to_bson(&Value::Int(7), Some(&Bson::Double(1.0))),
+            Bson::Double(7.0)
+        );
+        let date =
+            Bson::DateTime(bson::DateTime::parse_rfc3339_str("2026-01-02T03:04:05Z").unwrap());
+        match value_to_bson(&Value::Text("2026-01-02T03:04:05Z".into()), Some(&date)) {
+            Bson::DateTime(_) => {}
+            other => panic!("a date column stays a date, got {other:?}"),
+        }
+        // A string field keeps its text even when the text is a valid RFC3339 stamp.
+        assert_eq!(
+            value_to_bson(
+                &Value::Text("2026-01-02T03:04:05Z".into()),
+                Some(&Bson::String("ada".into()))
+            ),
+            Bson::String("2026-01-02T03:04:05Z".into())
+        );
+    }
 
     #[test]
     fn json_command_parses_one_document() {

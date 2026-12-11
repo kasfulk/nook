@@ -10,7 +10,7 @@ use nook_engine::{Level, Session};
 use crate::app::{Confirm, ConnStep, ConnectionForm, SshAuth, TestOutcome, UiState};
 use crate::strings::tr;
 use crate::table;
-use crate::theme::{self as design, Tokens};
+use crate::theme::{self as design, Mark, Tokens};
 
 /// The frame the command runner, data generation, export, preferences and the palette still use. The
 /// connection editor and its confirmation use [`dialog_shell`] instead — the design's own `.dlg`, with
@@ -28,6 +28,7 @@ pub fn show(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState, token
     confirmation(ui, session, state, tokens);
     command_runner(ui, session, state, tokens);
     datagen_dialog(ui, session, state, tokens);
+    crate::objects::show(ui, session, state, tokens);
     import_wizard_dialog(ui, session, state, tokens);
     export_dialog(ui, session, state, tokens);
     settings_dialog(ui, session, state, tokens);
@@ -75,7 +76,7 @@ struct EditorAction {
 /// `.dlg`: one centred modal — the whole window under `tokens.scrim`, on the design's frame at the
 /// design's width. `should_close()` is the backdrop click and Esc, so the × and both keys end the
 /// dialog the same way.
-fn dialog_shell(
+pub(crate) fn dialog_shell(
     ctx: &egui::Context,
     tokens: &Tokens,
     id: &str,
@@ -95,7 +96,7 @@ fn dialog_shell(
 
 /// `.dlg-b`: the step's body — `--s7` each side, `--s6` above and below, the step's children `--s5`
 /// apart. The band is content-sized, so every step's dialog is as tall as its own fields.
-fn dialogue_body(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn dialogue_body(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(design::S7, design::S6))
         .show(ui, |ui| {
@@ -525,7 +526,7 @@ fn general_step(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState, t
             }
             field_col(ui, 28.0, |ui| {
                 ui.add_space(f32::from(design::S6) + f32::from(design::S3));
-                if design::ghost_button(ui, tokens, "…", !editing).clicked() {
+                if design::ghost_button(ui, tokens, "…", None, !editing).clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .set_title("SQLite database")
                         .save_file()
@@ -823,6 +824,7 @@ fn advanced_step(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState, 
         ui,
         tokens,
         "Delete connection",
+        Some(Mark::Glyph(crate::icons::Glyph::Trash)),
         design::Emphasis::Danger,
         true,
     );
@@ -862,10 +864,22 @@ fn editor_footer(ui: &mut egui::Ui, tokens: &Tokens, state: &UiState, action: &m
             design::status_dot(ui, ink, design::STATUS_DOT);
             ui.label(RichText::new(line).size(design::T_SM).color(ink));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = f32::from(design::S4);
                 let retry = matches!(&outcome, Some(outcome) if !outcome.ok);
                 let label = if retry { "Retry" } else { "Test connection" };
-                let test =
-                    design::dialogue_button(ui, tokens, label, design::Emphasis::Ghost, editing);
+                let mark = if retry {
+                    Some(Mark::Glyph(crate::icons::Glyph::RotateCcw))
+                } else {
+                    Some(Mark::Glyph(crate::icons::Glyph::Plug))
+                };
+                let test = design::dialogue_button(
+                    ui,
+                    tokens,
+                    label,
+                    mark,
+                    design::Emphasis::Ghost,
+                    editing,
+                );
                 if editing {
                     if test.clicked() {
                         action.test = true;
@@ -887,10 +901,12 @@ fn editor_footer(ui: &mut egui::Ui, tokens: &Tokens, state: &UiState, action: &m
                     .color(tokens.text_dim),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = f32::from(design::S4);
                 let save = design::dialogue_button(
                     ui,
                     tokens,
                     "Save",
+                    Some(Mark::Glyph(crate::icons::Glyph::Save)),
                     design::Emphasis::Primary,
                     blocked.is_none(),
                 );
@@ -900,8 +916,15 @@ fn editor_footer(ui: &mut egui::Ui, tokens: &Tokens, state: &UiState, action: &m
                 if save.clicked() {
                     action.save = true;
                 }
-                if design::dialogue_button(ui, tokens, tr("Cancel"), design::Emphasis::Plain, true)
-                    .clicked()
+                if design::dialogue_button(
+                    ui,
+                    tokens,
+                    tr("Cancel"),
+                    Some(Mark::Glyph(crate::icons::Glyph::Ban)),
+                    design::Emphasis::Plain,
+                    true,
+                )
+                .clicked()
                 {
                     action.close = true;
                 }
@@ -1143,10 +1166,12 @@ fn confirmation(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState, t
                             .color(tokens.text_dim),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = f32::from(design::S4);
                         if design::dialogue_button(
                             ui,
                             tokens,
                             &confirm.action,
+                            None,
                             design::Emphasis::Danger,
                             confirm.satisfied(),
                         )
@@ -1158,6 +1183,7 @@ fn confirmation(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState, t
                             ui,
                             tokens,
                             "Cancel",
+                            Some(Mark::Glyph(crate::icons::Glyph::Ban)),
                             design::Emphasis::Plain,
                             true,
                         )
@@ -1275,7 +1301,7 @@ fn command_runner(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState,
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if design::primary_button(ui, tokens, tr("Run"), true).clicked() {
+                if design::primary_button(ui, tokens, tr("Run"), Some(Mark::Play) , true).clicked() {
                     match serde_json::from_str::<serde_json::Value>(&state.command_params) {
                         Ok(params) => {
                             let id = state.command_id.clone();
@@ -1298,7 +1324,7 @@ fn command_runner(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState,
                         }
                     }
                 }
-                if design::ghost_button(ui, tokens, "Insert the connection id", true).clicked() {
+                if design::ghost_button(ui, tokens, "Insert the connection id", Some(Mark::Glyph(crate::icons::Glyph::Braces)) , true).clicked() {
                     if let Some(index) = session.active_conn {
                         let id = session.conns[index].cfg.id.clone();
                         if let Ok(mut value) =
@@ -1313,7 +1339,7 @@ fn command_runner(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState,
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if design::ghost_button(ui, tokens, tr("Close"), true).clicked() {
+                    if design::ghost_button(ui, tokens, tr("Close"), Some(Mark::Glyph(crate::icons::Glyph::X)) , true).clicked() {
                         close = true;
                     }
                 });
@@ -1380,7 +1406,7 @@ fn datagen_dialog(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState,
                 });
             });
             ui.add_space(8.0);
-            design::section(ui, tokens, "Per column", Some("leave a column on auto to let the generator decide"));
+            design::section(ui, tokens, Some(crate::icons::Glyph::RectangleVertical) , "Per column", Some("leave a column on auto to let the generator decide"));
             ui.add_space(4.0);
             let columns = session
                 .conns
@@ -1422,7 +1448,7 @@ fn datagen_dialog(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState,
                 });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if design::primary_button(ui, tokens, "Insert", true).clicked() {
+                if design::primary_button(ui, tokens, "Insert", Some(Mark::Glyph(crate::icons::Glyph::Plus)) , true).clicked() {
                     let mut params = serde_json::json!({
                         "conn": session.conns[conn].cfg.id,
                         "table": table_ref.key(),
@@ -1439,7 +1465,7 @@ fn datagen_dialog(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState,
                         Err(e) => session.log(Level::Error, e.to_string()),
                     }
                 }
-                if design::ghost_button(ui, tokens, "Preview", true).clicked() {
+                if design::ghost_button(ui, tokens, "Preview", Some(Mark::Glyph(crate::icons::Glyph::Eye)) , true).clicked() {
                     let mut params = serde_json::json!({
                         "conn": session.conns[conn].cfg.id,
                         "table": table_ref.key(),
@@ -1454,7 +1480,7 @@ fn datagen_dialog(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState,
                         Err(e) => session.log(Level::Error, e.to_string()),
                     }
                 }
-                if design::ghost_button(ui, tokens, "Write .sql…", true).clicked() {
+                if design::ghost_button(ui, tokens, "Write .sql…", Some(Mark::Glyph(crate::icons::Glyph::FileCode)) , true).clicked() {
                     if let Some(path) =
                         state.pick_save_path(&format!("{}.sql", table_ref.table))
                     {
@@ -1476,7 +1502,7 @@ fn datagen_dialog(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState,
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if design::ghost_button(ui, tokens, tr("Close"), true).clicked() {
+                    if design::ghost_button(ui, tokens, tr("Close"), Some(Mark::Glyph(crate::icons::Glyph::X)) , true).clicked() {
                         close = true;
                     }
                 });
@@ -1497,7 +1523,8 @@ fn datagen_dialog(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState,
 ///
 /// The dry run is the point. `tools.importWizard` writes nothing, so a person can see the inferred
 /// types, the columns that would be skipped and the first rows before a 2 GB file lands in the wrong
-/// table. The commit sends the same parameters plus `mode` and the edited mapping.
+/// table. The commit sends the same parameters plus `mode` and the mapping the last dry run
+/// validated; a target picked after it disables Import until the dry run runs again.
 fn import_wizard_dialog(
     ui: &mut egui::Ui,
     session: &mut Session,
@@ -1521,6 +1548,18 @@ fn import_wizard_dialog(
         .default_width(660.0)
         .show(ui.ctx(), |ui| {
             ui.set_min_width(620.0);
+            // A different file or table means the report describes inputs that no longer hold: its
+            // columns, notes and mapping all belong to the old ones.
+            if next
+                .report_for
+                .as_ref()
+                .is_some_and(|(path, table)| path != next.path.trim() || table != next.table.trim())
+            {
+                next.report = None;
+                next.mapping.clear();
+                next.report_for = None;
+                next.stale = false;
+            }
             design::card_frame(tokens).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("File").size(11.5).color(tokens.text_dim));
@@ -1529,10 +1568,21 @@ fn import_wizard_dialog(
                             .desired_width(300.0)
                             .hint_text("~/data/users.csv"),
                     );
-                    if design::ghost_button(ui, tokens, "Browse…", true).clicked() {
+                    if design::ghost_button(
+                        ui,
+                        tokens,
+                        "Browse…",
+                        Some(Mark::Glyph(crate::icons::Glyph::FolderOpen)),
+                        true,
+                    )
+                    .clicked()
+                    {
                         if let Some(path) = rfd::FileDialog::new()
                             .set_title("Import")
-                            .add_filter("Data", &["csv", "json", "jsonl", "xml", "txt", "xlsx"])
+                            .add_filter(
+                                "Data",
+                                &["csv", "json", "jsonl", "xml", "txt", "xlsx", "dbf"],
+                            )
                             .pick_file()
                         {
                             next.path = path.to_string_lossy().into_owned();
@@ -1569,6 +1619,7 @@ fn import_wizard_dialog(
                 design::section(
                     ui,
                     tokens,
+                    Some(crate::icons::Glyph::Link),
                     "Mapping",
                     Some(&format!(
                         "{sampled} rows sampled · {} · {}",
@@ -1581,6 +1632,23 @@ fn import_wizard_dialog(
                     )),
                 );
                 ui.add_space(4.0);
+                // The table's own columns are the only valid targets: the catalog is the list the dry
+                // run validates against. A table that does not exist yet is created with the file's
+                // own column names, so there is nothing to choose and no editor.
+                let targets: Vec<String> = if exists {
+                    let reference = nook_engine::TableRef::parse(&next.table);
+                    next.conn
+                        .or(session.active_conn)
+                        .and_then(|i| session.conns.get(i))
+                        .and_then(|c| c.catalog.as_ref())
+                        .and_then(|cat| {
+                            cat.find_table(reference.schema.as_deref(), &reference.table)
+                        })
+                        .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 egui::ScrollArea::vertical()
                     .id_salt("import-columns")
                     .max_height(200.0)
@@ -1601,15 +1669,40 @@ fn import_wizard_dialog(
                                     if column["nullable"].as_bool().unwrap_or(false) {
                                         design::chip(ui, tokens, "nullable", tokens.text_faint);
                                     }
-                                    let target =
-                                        next.mapping.entry(source.clone()).or_insert_with(|| {
-                                            column["target"].as_str().unwrap_or(&source).to_string()
-                                        });
-                                    ui.add(
-                                        egui::TextEdit::singleline(target)
-                                            .desired_width(160.0)
-                                            .hint_text("target column"),
-                                    );
+                                    let target = next.mapping.entry(source.clone()).or_default();
+                                    if exists {
+                                        egui::ComboBox::from_id_salt((
+                                            "import-target",
+                                            source.clone(),
+                                        ))
+                                        .selected_text(if target.is_empty() {
+                                            "skip"
+                                        } else {
+                                            target.as_str()
+                                        })
+                                        .show_ui(
+                                            ui,
+                                            |ui| {
+                                                ui.selectable_value(target, String::new(), "skip");
+                                                for name in &targets {
+                                                    ui.selectable_value(
+                                                        target,
+                                                        name.clone(),
+                                                        name.as_str(),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    } else {
+                                        ui.label(
+                                            RichText::new(
+                                                column["target"].as_str().unwrap_or_default(),
+                                            )
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(tokens.text_dim),
+                                        );
+                                    }
                                     if let Some(sample) =
                                         column["sample"].as_array().and_then(|s| s.first())
                                     {
@@ -1628,7 +1721,13 @@ fn import_wizard_dialog(
                     });
                 if let Some(preview) = report["preview"].as_array() {
                     ui.add_space(8.0);
-                    design::section(ui, tokens, "First rows", None);
+                    design::section(
+                        ui,
+                        tokens,
+                        Some(crate::icons::Glyph::Table),
+                        "First rows",
+                        None,
+                    );
                     ui.add_space(4.0);
                     egui::ScrollArea::vertical()
                         .id_salt("import-preview")
@@ -1668,97 +1767,64 @@ fn import_wizard_dialog(
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if design::primary_button(ui, tokens, "Dry run", true).clicked() {
+                if design::primary_button(
+                    ui,
+                    tokens,
+                    "Dry run",
+                    Some(Mark::Glyph(crate::icons::Glyph::Eye)),
+                    true,
+                )
+                .clicked()
+                {
                     run_dry = true;
                 }
-                let ready = next.report.is_some()
-                    && !next.table.trim().is_empty()
-                    && !next.path.trim().is_empty();
-                if design::ghost_button(ui, tokens, "Import", ready).clicked() && ready {
+                if next.report.is_some() && next.stale {
+                    ui.label(
+                        RichText::new("Mapping changed — run Dry run again")
+                            .size(11.5)
+                            .color(tokens.warn),
+                    );
+                }
+                let ready = next.can_import();
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Import",
+                    Some(Mark::Glyph(crate::icons::Glyph::Upload)),
+                    ready,
+                )
+                .clicked()
+                    && ready
+                {
                     commit = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if design::ghost_button(ui, tokens, tr("Close"), true).clicked() {
+                    if design::ghost_button(
+                        ui,
+                        tokens,
+                        tr("Close"),
+                        Some(Mark::Glyph(crate::icons::Glyph::X)),
+                        true,
+                    )
+                    .clicked()
+                    {
                         close = true;
                     }
                 });
             });
         });
 
-    if run_dry {
-        next.report = None;
-        next.error = None;
-        let conn = next
-            .conn
-            .or(session.active_conn)
-            .and_then(|i| session.conns.get(i).map(|c| c.cfg.id.clone()));
-        if let (Some(conn), false) = (
-            conn,
-            next.path.trim().is_empty() || next.table.trim().is_empty(),
-        ) {
-            let mut params = serde_json::json!({
-                "conn": conn,
-                "path": next.path.trim(),
-                "table": next.table.trim(),
-            });
-            if !next.mode.is_empty() {
-                params["mode"] = serde_json::json!(next.mode);
-            }
-            match session.run("tools.importWizard", params) {
-                Ok(value) => {
-                    next.report = Some(value);
-                    next.mapping.clear();
-                }
-                Err(e) => next.error = Some(e.message().to_string()),
-            }
-        }
+    // A target picked after the dry run is not what the report validated, so Import waits for
+    // another dry run — it costs a file read, never a write.
+    if next.mapping != wizard.mapping {
+        next.stale = true;
     }
-    if commit {
-        let conn = next
-            .conn
-            .or(session.active_conn)
-            .and_then(|i| session.conns.get(i).map(|c| c.cfg.id.clone()));
-        if let Some(conn) = conn {
-            let lower = next.path.to_ascii_lowercase();
-            let command = if lower.ends_with(".xml") {
-                "tools.importXml"
-            } else if lower.ends_with(".dbf") {
-                "tools.importDbf"
-            } else if lower.ends_with(".txt") || lower.ends_with(".text") {
-                "tools.textImporter"
-            } else if lower.ends_with(".json") || lower.ends_with(".jsonl") {
-                "tools.importJson"
-            } else if lower.ends_with(".xlsx") {
-                "tools.importExcel"
-            } else {
-                "tools.importCsv"
-            };
-            let mapping = next.mapping_entries();
-            let mut params = serde_json::json!({
-                "conn": conn,
-                "path": next.path.trim(),
-                "table": next.table.trim(),
-                "mode": next.mode,
-            });
-            if !mapping.is_empty() {
-                params["columnMapping"] = serde_json::json!(mapping);
-            }
-            match session.run(command, params) {
-                Ok(value) => {
-                    let inserted = value["inserted"].as_u64().unwrap_or(0);
-                    let failed = value["failed_at_row"].as_u64();
-                    match failed {
-                        Some(row) => session.log(
-                            Level::Error,
-                            format!("import stopped at row {row}; {inserted} rows are committed"),
-                        ),
-                        None => session.log(Level::Success, format!("imported {inserted} rows")),
-                    }
-                    close = true;
-                }
-                Err(e) => next.error = Some(e.message().to_string()),
-            }
-        }
+
+    if run_dry {
+        next.dry_run(session);
+    }
+    if commit && next.import(session) {
+        close = true;
     }
     state.import_wizard = if close || !open { None } else { Some(next) };
 }
@@ -1816,7 +1882,15 @@ fn export_dialog(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState, 
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if design::primary_button(ui, tokens, "Choose file and export", true).clicked() {
+                if design::primary_button(
+                    ui,
+                    tokens,
+                    "Choose file and export",
+                    Some(Mark::Glyph(crate::icons::Glyph::Export)),
+                    true,
+                )
+                .clicked()
+                {
                     let default = match &table_ref {
                         Some(t) => format!("{}.{}", t.table, extension(&state.export_format)),
                         None => format!("grid.{}", extension(&state.export_format)),
@@ -1854,7 +1928,15 @@ fn export_dialog(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState, 
                         }
                     }
                 }
-                if design::ghost_button(ui, tokens, "Import a file…", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Import a file…",
+                    Some(Mark::Glyph(crate::icons::Glyph::Upload)),
+                    true,
+                )
+                .clicked()
+                {
                     if let Some(path) = rfd::FileDialog::new()
                         .set_title("CSV, TSV or JSON to import")
                         .add_filter("data", &["csv", "json", "tsv", "txt"])
@@ -1895,7 +1977,15 @@ fn export_dialog(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState, 
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if design::ghost_button(ui, tokens, tr("Cancel"), true).clicked() {
+                    if design::ghost_button(
+                        ui,
+                        tokens,
+                        tr("Cancel"),
+                        Some(Mark::Glyph(crate::icons::Glyph::Ban)),
+                        true,
+                    )
+                    .clicked()
+                    {
                         close = true;
                     }
                 });
@@ -2040,6 +2130,54 @@ fn settings_dialog(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState
                 });
             });
             ui.add_space(8.0);
+            // ponytail: the combo lists palette names without a swatch; add a design::dot beside it
+            // when a user wants to see the colour before picking.
+            design::card_frame(tokens).show(ui, |ui| {
+                ui.label(
+                    RichText::new(tr("Data type colours"))
+                        .size(11.5)
+                        .color(tokens.text_dim),
+                );
+                ui.add_space(f32::from(design::S2));
+                ui.horizontal_wrapped(|ui| {
+                    for (class, label) in [
+                        ("number", "Number"),
+                        ("date", "Date and time"),
+                        ("boolean", "Boolean"),
+                        ("json", "JSON"),
+                        ("blob", "Binary"),
+                    ] {
+                        let mut value = session
+                            .settings
+                            .type_colors
+                            .get(class)
+                            .cloned()
+                            .unwrap_or_default();
+                        let options: Vec<(String, String)> = nook_engine::TYPE_COLOUR_NAMES
+                            .iter()
+                            .map(|name| ((*name).to_owned(), (*name).to_owned()))
+                            .collect();
+                        if select_field(
+                            ui,
+                            tokens,
+                            tr(label),
+                            88.0,
+                            &format!("type-colour-{class}"),
+                            &options,
+                            &mut value,
+                            true,
+                        )
+                        .changed()
+                        {
+                            let _ = session.run(
+                                "data.typeColors",
+                                serde_json::json!({ "colours": { class: value } }),
+                            );
+                        }
+                    }
+                });
+            });
+            ui.add_space(8.0);
             design::card_frame(tokens).show(ui, |ui| {
                 ui.label(RichText::new("Safety").size(11.5).color(tokens.text_dim));
                 ui.add_space(f32::from(design::S2));
@@ -2126,7 +2264,15 @@ fn settings_dialog(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState
             });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if design::primary_button(ui, tokens, tr("Close"), true).clicked() {
+                if design::primary_button(
+                    ui,
+                    tokens,
+                    tr("Close"),
+                    Some(Mark::Glyph(crate::icons::Glyph::X)),
+                    true,
+                )
+                .clicked()
+                {
                     close = true;
                 }
             });
@@ -2181,12 +2327,26 @@ fn safe_prompt(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState, to
             }
             ui.add_space(f32::from(design::S4));
             ui.horizontal(|ui| {
-                if design::primary_button(ui, tokens, "Confirm", !prompt.password.is_empty())
-                    .clicked()
+                if design::primary_button(
+                    ui,
+                    tokens,
+                    "Confirm",
+                    Some(Mark::Glyph(crate::icons::Glyph::Check)),
+                    !prompt.password.is_empty(),
+                )
+                .clicked()
                 {
                     submit = true;
                 }
-                if design::ghost_button(ui, tokens, tr("Cancel"), true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    tr("Cancel"),
+                    Some(Mark::Glyph(crate::icons::Glyph::Ban)),
+                    true,
+                )
+                .clicked()
+                {
                     close = true;
                 }
             });
@@ -2678,6 +2838,30 @@ mod tests {
         }
     }
 
+    /// The preferences dialog is the only surface for `data.typeColors`, and the control channel has
+    /// no method that opens it: the card is verified the way the other dialogs are, by painting the
+    /// frame and reading what it laid down.
+    #[test]
+    fn the_preferences_dialog_offers_a_colour_for_every_class() {
+        let mut editor = Editor::new();
+        editor.state.connection_open = false;
+        editor.state.settings_open = true;
+        let painted = editor.frame(Vec::new());
+        for label in [
+            "Data type colours",
+            "Number",
+            "Date and time",
+            "Boolean",
+            "JSON",
+            "Binary",
+        ] {
+            assert!(
+                text_pos(&painted, label).is_some(),
+                "no {label:?} row in the preferences card"
+            );
+        }
+    }
+
     /// The editor is the design's `.dlg`: the window under the scrim, a 560px dialog centred in the
     /// 1440 the design draws it in, the 68px head at its top with its `--s7` inset — which is the
     /// body's content edge as well — and the 89px footer below it.
@@ -3153,5 +3337,98 @@ mod tests {
             test_line(&tunnel),
             "tunnel ok · jump.example.com:22 · local 15432 · 40 ms"
         );
+    }
+
+    /// A wizard holding a report for `/tmp/p.csv` and its two columns, ready to commit.
+    fn wizard_with_report() -> crate::app::ImportWizard {
+        let mut wizard = crate::app::ImportWizard::new(Some(0));
+        wizard.path = "/tmp/p.csv".into();
+        wizard.table = "people".into();
+        wizard.report_for = Some(("/tmp/p.csv".into(), "people".into()));
+        wizard.report = Some(serde_json::json!({
+            "target_exists": true,
+            "rows_sampled": 2,
+            "encoding": "utf-8",
+            "columns": [
+                {"source": "id", "inferred": "integer", "target": "id"},
+                {"source": "mail", "inferred": "text", "target": "email"},
+            ],
+            "notes": [],
+            "preview": [],
+        }));
+        wizard.mapping.insert("id".into(), "id".into());
+        wizard.mapping.insert("mail".into(), "email".into());
+        wizard
+    }
+
+    /// A target picked after the dry run is not what the report validated: the footer says so and
+    /// Import goes dark rather than firing a mapping nothing checked.
+    #[test]
+    fn a_stale_mapping_disables_import_and_says_why() {
+        let mut editor = Editor::new();
+        editor.state.connection_open = false;
+        editor.state.import_wizard = Some(wizard_with_report());
+        let painted = editor.frame(Vec::new());
+        assert!(
+            text_pos(&painted, "Mapping changed — run Dry run again").is_none(),
+            "a fresh report carries no warning"
+        );
+        assert!(
+            editor
+                .state
+                .import_wizard
+                .as_ref()
+                .is_some_and(|wizard| wizard.can_import()),
+            "a fresh report arms Import"
+        );
+
+        if let Some(wizard) = editor.state.import_wizard.as_mut() {
+            wizard.stale = true;
+        }
+        let painted = editor.frame(Vec::new());
+        assert_eq!(
+            ink(&painted, "Mapping changed — run Dry run again"),
+            Some(editor.tokens.warn),
+            "the footer says why Import is dark"
+        );
+        assert!(
+            !editor
+                .state
+                .import_wizard
+                .as_ref()
+                .is_some_and(|wizard| wizard.can_import()),
+            "an edited mapping disarms Import until the dry run runs again"
+        );
+    }
+
+    /// The report belongs to one file and one table. Renaming the path drops it — and its mapping —
+    /// so the panel cannot offer targets that came from another file's columns.
+    #[test]
+    fn a_new_file_drops_the_report_and_its_mapping() {
+        let mut editor = Editor::new();
+        editor.state.connection_open = false;
+        editor.state.import_wizard = Some(wizard_with_report());
+        let _ = editor.frame(Vec::new());
+        assert!(
+            editor
+                .state
+                .import_wizard
+                .as_ref()
+                .is_some_and(|wizard| wizard.report.is_some()),
+            "the report survives a frame that changed nothing"
+        );
+
+        if let Some(wizard) = editor.state.import_wizard.as_mut() {
+            wizard.path = "/tmp/q.csv".into();
+        }
+        let _ = editor.frame(Vec::new());
+        let wizard = editor
+            .state
+            .import_wizard
+            .as_ref()
+            .expect("the wizard stays open");
+        assert!(wizard.report.is_none(), "a new file drops the report");
+        assert!(wizard.mapping.is_empty(), "and the mapping with it");
+        assert!(!wizard.can_import(), "nothing is left to import");
     }
 }

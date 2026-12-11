@@ -9,7 +9,7 @@ use crate::control::Control;
 use crate::icons::{self, Glyph};
 use crate::strings;
 use crate::table::TableState;
-use crate::theme::{self as t, Tokens, APP_BAR_H, STATUS_H, TAB_BAR_H, TAB_H};
+use crate::theme::{self as t, Mark, Tokens, APP_BAR_H, STATUS_H, TAB_BAR_H, TAB_H};
 use crate::{dialogs, grid, tree, views, Options};
 
 /// Top-level menus. Each one owns registry groups, so the registry stays the single list of actions
@@ -311,6 +311,95 @@ impl Default for DatagenForm {
     }
 }
 
+/// Which object editor is open. One dialog serves all three registry commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectKind {
+    Trigger,
+    Routine,
+    Sequence,
+}
+
+impl ObjectKind {
+    pub fn command(self) -> &'static str {
+        match self {
+            ObjectKind::Trigger => "schema.triggerEditor",
+            ObjectKind::Routine => "schema.functionEditor",
+            ObjectKind::Sequence => "schema.sequenceEditor",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ObjectKind::Trigger => "Trigger",
+            ObjectKind::Routine => "Function or procedure",
+            ObjectKind::Sequence => "Sequence",
+        }
+    }
+}
+
+/// The visual trigger/function/sequence editor: what the dialog holds between frames.
+///
+/// The list and the definition come from the same commands the palette and the CLI use; the dialog
+/// adds no engine surface, it only stops a person from having to hand-write JSON.
+#[derive(Debug, Clone)]
+pub struct ObjectEditor {
+    pub conn: usize,
+    pub kind: ObjectKind,
+    /// The trigger's table. Routine and sequence commands ignore it.
+    pub table: TableRef,
+    pub selected: Option<String>,
+    /// The selected object's stored definition, as the catalog holds it.
+    pub stored: Option<String>,
+    /// `kind` and `schema` of the selected routine/sequence, for its drop. Empty for triggers.
+    pub selected_kind: String,
+    pub selected_schema: String,
+    pub name: String,
+    /// Target schema for a routine or sequence; empty means the server's default.
+    pub schema: String,
+    /// Trigger timing: `BEFORE`, `AFTER` or `INSTEAD OF`.
+    pub timing: String,
+    /// Trigger event: `INSERT`, `UPDATE` or `DELETE`.
+    pub event: String,
+    /// Trigger body, or a routine's body sql.
+    pub body: String,
+    /// `function` or `procedure`.
+    pub routine_kind: String,
+    pub start: i64,
+    pub increment: i64,
+    pub min: String,
+    pub max: String,
+    pub cycle: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+}
+
+impl ObjectEditor {
+    pub fn new(conn: usize, kind: ObjectKind, table: TableRef) -> Self {
+        ObjectEditor {
+            conn,
+            kind,
+            table,
+            selected: None,
+            stored: None,
+            selected_kind: String::new(),
+            selected_schema: String::new(),
+            name: String::new(),
+            schema: String::new(),
+            timing: "AFTER".into(),
+            event: "INSERT".into(),
+            body: String::new(),
+            routine_kind: "function".into(),
+            start: 1,
+            increment: 1,
+            min: String::new(),
+            max: String::new(),
+            cycle: false,
+            error: None,
+            notice: None,
+        }
+    }
+}
+
 /// The import wizard: the file, the target table, and whatever the dry run reported.
 ///
 /// The report is held as the engine's own JSON, not a re-typed struct: the wizard is a view of
@@ -323,7 +412,12 @@ pub struct ImportWizard {
     pub mode: String,
     /// The dry run's JSON, once one has been run.
     pub report: Option<serde_json::Value>,
-    /// A mapping edited in the wizard, keyed by source column.
+    /// The file and table the report describes, trimmed as they were sent. A different path or
+    /// table means the report no longer describes what the buttons would run.
+    pub report_for: Option<(String, String)>,
+    /// The mapping was edited after the dry run, so the report no longer validates it.
+    pub stale: bool,
+    /// A mapping edited in the wizard, keyed by source column. An empty target skips the column.
     pub mapping: std::collections::BTreeMap<String, String>,
     pub error: Option<String>,
 }
@@ -337,13 +431,149 @@ impl ImportWizard {
         }
     }
 
-    /// The `columnMapping` entries this wizard would send.
+    /// The `columnMapping` entries this wizard would send: every source the person kept, identity
+    /// included. The engine treats a mapping as the whole column list, so leaving an untouched
+    /// column out would silently drop it.
     pub fn mapping_entries(&self) -> Vec<String> {
         self.mapping
             .iter()
-            .filter(|(source, target)| !target.trim().is_empty() && *source != *target)
-            .map(|(source, target)| format!("{source}={target}"))
+            .filter_map(|(source, target)| {
+                let target = target.trim();
+                (!target.is_empty()).then(|| format!("{source}={target}"))
+            })
             .collect()
+    }
+
+    /// Whether Import may fire: only on a report for the current file and table, with no edit since
+    /// the dry run that produced it, and with at least one column left.
+    pub fn can_import(&self) -> bool {
+        if self.report.is_none()
+            || self.stale
+            || self.path.trim().is_empty()
+            || self.table.trim().is_empty()
+        {
+            return false;
+        }
+        // Every column skipped is not an import: the engine reads an empty mapping as "map by name",
+        // the opposite of what the editor shows.
+        let target_exists = self
+            .report
+            .as_ref()
+            .map(|report| report["target_exists"].as_bool().unwrap_or(false))
+            .unwrap_or(false);
+        !target_exists || !self.mapping_entries().is_empty()
+    }
+
+    /// Run the dry run for the current file, table, mode and mapping. On success the report replaces
+    /// the old one and the mapping is reseeded from it: every file column, empty for one the table
+    /// lacks. On failure the report is dropped — it described inputs that no longer hold — and the
+    /// error is the engine's own sentence.
+    pub fn dry_run(&mut self, session: &mut Session) {
+        let Some(conn) = self
+            .conn
+            .or(session.active_conn)
+            .and_then(|i| session.conns.get(i).map(|c| c.cfg.id.clone()))
+        else {
+            self.error = Some("no connection is open".to_string());
+            return;
+        };
+        if self.path.trim().is_empty() || self.table.trim().is_empty() {
+            self.error = Some("a dry run needs a file and a table".to_string());
+            return;
+        }
+        // The mapping is the whole column list, so it goes whenever the editor holds one. The engine
+        // validates it against the catalog (and refuses one for a table it would still have to
+        // create), which is exactly the check the dry run exists to show.
+        let mut params = serde_json::json!({
+            "conn": conn,
+            "path": self.path.trim(),
+            "table": self.table.trim(),
+        });
+        if !self.mode.is_empty() {
+            params["mode"] = serde_json::json!(self.mode);
+        }
+        let mapping = self.mapping_entries();
+        if !mapping.is_empty() {
+            params["columnMapping"] = serde_json::json!(mapping);
+        }
+        match session.run("tools.importWizard", params) {
+            Ok(report) => {
+                if report["target_exists"].as_bool().unwrap_or(false) {
+                    self.mapping.clear();
+                    if let Some(columns) = report["columns"].as_array() {
+                        for column in columns {
+                            let source = column["source"].as_str().unwrap_or_default().to_string();
+                            let target = column["target"].as_str().unwrap_or_default().to_string();
+                            self.mapping.insert(source, target);
+                        }
+                    }
+                }
+                self.report_for =
+                    Some((self.path.trim().to_string(), self.table.trim().to_string()));
+                self.stale = false;
+                self.error = None;
+                self.report = Some(report);
+            }
+            Err(e) => {
+                self.report = None;
+                self.report_for = None;
+                self.error = Some(e.message().to_string());
+            }
+        }
+    }
+
+    /// Run the import the file's extension picks, with the mapping the dry run validated. On success
+    /// the outcome is in the session log; either way the answer is whether the dialog should close.
+    pub fn import(&mut self, session: &mut Session) -> bool {
+        let Some(conn) = self
+            .conn
+            .or(session.active_conn)
+            .and_then(|i| session.conns.get(i).map(|c| c.cfg.id.clone()))
+        else {
+            self.error = Some("no connection is open".to_string());
+            return false;
+        };
+        let lower = self.path.to_ascii_lowercase();
+        let command = if lower.ends_with(".xml") {
+            "tools.importXml"
+        } else if lower.ends_with(".dbf") {
+            "tools.importDbf"
+        } else if lower.ends_with(".txt") || lower.ends_with(".text") {
+            "tools.textImporter"
+        } else if lower.ends_with(".json") || lower.ends_with(".jsonl") {
+            "tools.importJson"
+        } else if lower.ends_with(".xlsx") {
+            "tools.importExcel"
+        } else {
+            "tools.importCsv"
+        };
+        let mut params = serde_json::json!({
+            "conn": conn,
+            "path": self.path.trim(),
+            "table": self.table.trim(),
+            "mode": self.mode,
+        });
+        let mapping = self.mapping_entries();
+        if !mapping.is_empty() {
+            params["columnMapping"] = serde_json::json!(mapping);
+        }
+        match session.run(command, params) {
+            Ok(value) => {
+                let inserted = value["inserted"].as_u64().unwrap_or(0);
+                match value["failed_at_row"].as_u64() {
+                    Some(row) => session.log(
+                        Level::Error,
+                        format!("import stopped at row {row}; {inserted} rows are committed"),
+                    ),
+                    None => session.log(Level::Success, format!("imported {inserted} rows")),
+                }
+                true
+            }
+            Err(e) => {
+                self.error = Some(e.message().to_string());
+                false
+            }
+        }
     }
 }
 
@@ -493,6 +723,8 @@ pub struct UiState {
     pub command_result: Option<String>,
     pub datagen_target: Option<(usize, TableRef)>,
     pub datagen_form: DatagenForm,
+    /// The trigger/function/sequence editor. `None` when closed.
+    pub object_editor: Option<ObjectEditor>,
     /// The import wizard: a file, a table, and the dry run's report. `None` when closed.
     pub import_wizard: Option<ImportWizard>,
     pub export_table: Option<TableRef>,
@@ -545,6 +777,8 @@ pub struct UiState {
     /// `security` process per provider. `None` means "read it again": set when the dialog opens and
     /// after a provider is picked.
     pub ai_providers: Option<serde_json::Value>,
+    /// The query builder band: `None` when closed, otherwise the form being drafted.
+    pub builder_band: Option<crate::builder::BuilderForm>,
     /// Form view on the data tab: the selected record as a vertical form. A flag on the UI state,
     /// not the engine's — the engine command is stateless and reads whatever row it is handed.
     pub form_view: bool,
@@ -674,6 +908,7 @@ impl Default for UiState {
             command_result: None,
             datagen_target: None,
             datagen_form: DatagenForm::default(),
+            object_editor: None,
             import_wizard: None,
             export_table: None,
             export_conn: None,
@@ -705,6 +940,7 @@ impl Default for UiState {
             quit: false,
             ai_band: false,
             ai_form: AiForm::default(),
+            builder_band: None,
             ai_providers: None,
             ai_request: None,
             form_view: false,
@@ -863,12 +1099,25 @@ impl UiState {
         self.export_format = format.to_string();
     }
 
+    /// The one save dialog every export button opens. `filter` is the pair the dialog shows in its
+    /// format list; a plain file save passes none.
+    pub fn pick_save_path_filtered(
+        &self,
+        title: &str,
+        default: &str,
+        filter: Option<(&str, &str)>,
+    ) -> Option<String> {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(title)
+            .set_file_name(default);
+        if let Some((label, ext)) = filter {
+            dialog = dialog.add_filter(label, &[ext]);
+        }
+        dialog.save_file().map(|p| p.to_string_lossy().into_owned())
+    }
+
     pub fn pick_save_path(&self, default: &str) -> Option<String> {
-        rfd::FileDialog::new()
-            .set_title("Save as")
-            .set_file_name(default)
-            .save_file()
-            .map(|p| p.to_string_lossy().into_owned())
+        self.pick_save_path_filtered("Save as", default, None)
     }
 
     /// Load the ER diagram into the active tab.
@@ -876,6 +1125,10 @@ impl UiState {
         let params = serde_json::json!({ "conn": session.conns[conn].cfg.id });
         match session.run("diagram.erDiagram", params) {
             Ok(value) => {
+                // The payload now carries the saved positions, so an offset left from a drag under
+                // the old payload would be applied twice. A reload starts the overlay empty.
+                self.diagram_drag = None;
+                self.diagram_moved.clear();
                 if let Ok(tab) = session.active_tab_mut() {
                     tab.payload.insert("diagram".into(), value);
                     tab.conn = Some(conn);
@@ -1105,7 +1358,10 @@ impl NookApp {
                     })).collect::<Vec<_>>(),
                     "tabs": self.session.tabs.iter().enumerate().map(|(index, t)| serde_json::json!({
                         "index": index, "title": t.title, "kind": format!("{:?}", t.kind).to_lowercase(),
-                        "rows": t.grid.result.row_count(), "pending": t.grid.pending.len(),
+                        "rows": match t.kind {
+                            TabKind::Pinned => t.pinned.as_ref().map(|p| p.result.row_count()).unwrap_or(0),
+                            _ => t.grid.result.row_count(),
+                        }, "pending": t.grid.pending.len(),
                     })).collect::<Vec<_>>(),
                     "messages": self.session.messages.len(),
                     // The locale the chrome is actually painting in, and one string it resolved, so
@@ -1121,6 +1377,10 @@ impl NookApp {
                         .and_then(|i| self.session.tabs.get(*i))
                         .map(|t| t.sql.split.is_some())
                         .unwrap_or(false),
+                    "builder": self.state.builder_band.as_ref().map(|form| serde_json::json!({
+                        "kind": form.kind.label(), "tables": form.tables.len(),
+                        "conditions": form.conditions.len(),
+                    })),
                     // The find bar's own state: the shortcut opens it, and a script proves it the
                     // same way it proves zen.
                     "find": self.state.find.as_ref().map(|bar| serde_json::json!({
@@ -1304,11 +1564,13 @@ impl NookApp {
                         .and_then(|s| s.as_str())
                         .unwrap_or_default()
                         .to_string();
-                    match self.session.active_tab_mut() {
-                        Ok(tab) => {
-                            tab.sql.text = sql;
-                            serde_json::json!({"ok": true})
-                        }
+                    // The engine owns the read-only rule: routing the write there keeps the
+                    // control channel from mutating a pinned snapshot.
+                    match self
+                        .session
+                        .run("tab.setEditorText", serde_json::json!({"sql": sql}))
+                    {
+                        Ok(_) => serde_json::json!({"ok": true}),
                         Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
                     }
                 }
@@ -1362,6 +1624,44 @@ impl NookApp {
                         Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
                     }
                 }
+                "ui.setBuilderBand" => {
+                    let open = request
+                        .params
+                        .get("open")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(true);
+                    let parsed = match request
+                        .params
+                        .get("kind")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("find")
+                    {
+                        "find" => Ok(crate::builder::Kind::Find),
+                        "aggregate" => Ok(crate::builder::Kind::Aggregate),
+                        other => Err(format!("unknown kind {other:?}; use find or aggregate")),
+                    };
+                    match parsed {
+                        Err(error) => serde_json::json!({"ok": false, "error": error}),
+                        Ok(kind) => {
+                            self.state.builder_band = None;
+                            if open {
+                                let mut form = crate::builder::BuilderForm {
+                                    kind,
+                                    ..crate::builder::BuilderForm::default()
+                                };
+                                crate::builder::seed(&mut self.session, &mut form);
+                                self.state.builder_band = Some(form);
+                            }
+                            ctx.request_repaint();
+                            serde_json::json!({
+                                "ok": true,
+                                "open": self.state.builder_band.is_some(),
+                                "kind": kind.label(),
+                                "tables": self.state.builder_band.as_ref().map_or(0, |f| f.tables.len()),
+                            })
+                        }
+                    }
+                }
                 "ui.setAiBand" => {
                     let open = request
                         .params
@@ -1381,6 +1681,190 @@ impl NookApp {
                         "key_set": self.state.ai_form.key_set,
                         "mentions": self.state.ai_form.mentions.len(),
                     })
+                }
+                "ui.importWizard" => {
+                    // Opens the import wizard the tree opens, with the file, table, mode and mapping
+                    // filled in, so the dialog and its dry run can be driven and photographed.
+                    let open = request
+                        .params
+                        .get("open")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    if !open {
+                        self.state.import_wizard = None;
+                        serde_json::json!({"ok": true, "open": false})
+                    } else {
+                        let resolved = match request.params.get("conn") {
+                            None | Some(Value::Null) => Ok(self.session.active_conn),
+                            Some(value) => value
+                                .as_str()
+                                .ok_or_else(|| "conn must be a connection id".to_string())
+                                .and_then(|id| {
+                                    self.session.conn_index(id).map(Some).map_err(|_| {
+                                        format!(
+                                            "no such connection '{id}'; try {}",
+                                            self.connection_ids()
+                                        )
+                                    })
+                                }),
+                        };
+                        match resolved {
+                            Err(error) => serde_json::json!({"ok": false, "error": error}),
+                            Ok(None) => {
+                                serde_json::json!({"ok": false, "error": "no connection is open"})
+                            }
+                            Ok(Some(index)) => {
+                                let mut wizard = ImportWizard::new(Some(index));
+                                if let Some(path) =
+                                    request.params.get("path").and_then(|v| v.as_str())
+                                {
+                                    wizard.path = path.to_string();
+                                }
+                                if let Some(table) =
+                                    request.params.get("table").and_then(|v| v.as_str())
+                                {
+                                    wizard.table = table.to_string();
+                                }
+                                if let Some(mode) =
+                                    request.params.get("mode").and_then(|v| v.as_str())
+                                {
+                                    wizard.mode = mode.to_string();
+                                }
+                                if let Some(map) =
+                                    request.params.get("mapping").and_then(|v| v.as_object())
+                                {
+                                    for (source, target) in map {
+                                        wizard.mapping.insert(
+                                            source.clone(),
+                                            target.as_str().unwrap_or_default().to_string(),
+                                        );
+                                    }
+                                }
+                                let run = request.params.get("run").and_then(|v| v.as_str());
+                                if !matches!(run, None | Some("dry") | Some("import")) {
+                                    serde_json::json!({
+                                        "ok": false,
+                                        "error": format!(
+                                            "unknown run '{}'; use dry or import",
+                                            run.unwrap_or_default()
+                                        ),
+                                    })
+                                } else {
+                                    if run == Some("dry") {
+                                        wizard.dry_run(&mut self.session);
+                                    }
+                                    let closed =
+                                        run == Some("import") && wizard.import(&mut self.session);
+                                    let target_exists = wizard
+                                        .report
+                                        .as_ref()
+                                        .and_then(|report| report["target_exists"].as_bool());
+                                    let reply = serde_json::json!({
+                                        "ok": true,
+                                        "open": !closed,
+                                        "error": wizard.error,
+                                        "stale": wizard.stale,
+                                        "mapping": wizard.mapping,
+                                        "target_exists": target_exists,
+                                    });
+                                    self.state.import_wizard =
+                                        if closed { None } else { Some(wizard) };
+                                    ctx.request_repaint();
+                                    reply
+                                }
+                            }
+                        }
+                    }
+                }
+                "ui.objectEditor" => {
+                    // Scriptable like `ui.importWizard`: the dialog opens without a click the
+                    // control channel cannot make, so it can be driven and photographed.
+                    let open = request
+                        .params
+                        .get("open")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    if !open {
+                        self.state.object_editor = None;
+                        serde_json::json!({"ok": true, "open": false})
+                    } else {
+                        let kind = match request
+                            .params
+                            .get("kind")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("trigger")
+                        {
+                            "trigger" => Ok(ObjectKind::Trigger),
+                            "function" | "routine" => Ok(ObjectKind::Routine),
+                            "sequence" => Ok(ObjectKind::Sequence),
+                            other => Err(format!(
+                                "unknown kind '{other}'; try trigger, function or sequence"
+                            )),
+                        };
+                        match kind {
+                            Err(error) => serde_json::json!({"ok": false, "error": error}),
+                            Ok(kind) => {
+                                let resolved = match request.params.get("conn") {
+                                    None | Some(Value::Null) => Ok(self.session.active_conn),
+                                    Some(value) => value
+                                        .as_str()
+                                        .ok_or_else(|| "conn must be a connection id".to_string())
+                                        .and_then(|id| {
+                                            self.session.conn_index(id).map(Some).map_err(|_| {
+                                                format!(
+                                                    "no such connection '{id}'; try {}",
+                                                    self.connection_ids()
+                                                )
+                                            })
+                                        }),
+                                };
+                                match resolved {
+                                    Err(error) => serde_json::json!({"ok": false, "error": error}),
+                                    Ok(None) => {
+                                        serde_json::json!({"ok": false, "error": "no connection is open"})
+                                    }
+                                    Ok(Some(index)) => {
+                                        let table = request
+                                            .params
+                                            .get("table")
+                                            .and_then(|v| v.as_str())
+                                            .map(TableRef::parse)
+                                            .or_else(|| {
+                                                self.session
+                                                    .active_tab
+                                                    .and_then(|i| self.session.tabs.get(i))
+                                                    .and_then(|tab| tab.grid.table.clone())
+                                            });
+                                        match (kind, table) {
+                                            (ObjectKind::Trigger, None) => serde_json::json!({
+                                                "ok": false,
+                                                "error": "trigger needs \"table\"",
+                                            }),
+                                            (kind, table) => {
+                                                let reference = table.unwrap_or(TableRef {
+                                                    schema: None,
+                                                    table: String::new(),
+                                                });
+                                                self.state.object_editor = Some(ObjectEditor::new(
+                                                    index,
+                                                    kind,
+                                                    reference.clone(),
+                                                ));
+                                                ctx.request_repaint();
+                                                serde_json::json!({
+                                                    "ok": true,
+                                                    "open": true,
+                                                    "conn": self.session.conns[index].cfg.id,
+                                                    "table": reference.key(),
+                                                    "kind": kind.label(),
+                                                })
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 "ui.messages" => serde_json::json!({
                     "messages": self.session.messages.iter().rev().take(50).map(|m| serde_json::json!({
@@ -2236,6 +2720,9 @@ impl NookApp {
             TabKind::Transfer => {
                 views::transfer(ui, &mut self.session, index, &mut self.state, tokens)
             }
+            TabKind::Pinned => {
+                crate::builder::pinned_view(ui, &mut self.session, index, &mut self.state, tokens)
+            }
             TabKind::Users => {
                 if !self.session.tabs[index].payload.contains_key("users") {
                     if let Some(conn) = self.session.tabs[index].conn {
@@ -2315,6 +2802,9 @@ impl NookApp {
                                 Some(tab.grid.result.row_count()),
                                 Some(tab.grid.result.elapsed_ms),
                             ),
+                            TabKind::Pinned => {
+                                (tab.pinned.as_ref().map(|p| p.result.row_count()), None)
+                            }
                             _ => (None, None),
                         };
                         let mut line = tab.title.clone();
@@ -2404,11 +2894,15 @@ impl NookApp {
                     .size(11.0)
                     .color(tokens.text_faint),
             );
-            if t::ghost_button(ui, tokens, "Clear", true).clicked() {
+            if t::ghost_button(ui, tokens, "Clear", Some(Mark::Glyph(Glyph::Eraser)), true)
+                .clicked()
+            {
                 let _ = self.session.run("app.clearLog", serde_json::json!({}));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if t::ghost_button(ui, tokens, "Hide", true).clicked() {
+                if t::ghost_button(ui, tokens, "Hide", Some(Mark::Glyph(Glyph::EyeOff)), true)
+                    .clicked()
+                {
                     self.state.log_open = false;
                 }
             });
@@ -3302,6 +3796,7 @@ impl eframe::App for NookApp {
         tokens.apply(&ctx);
         // Before anything paints: a dialog's buttons read this, and they have no settings handle.
         strings::set_locale(&self.session.settings.locale);
+        crate::table::set_type_colours(&self.session.settings.type_colors);
 
         self.handle_control(&ctx);
         self.handle_shot(&ctx);
@@ -3847,6 +4342,183 @@ mod tests {
         assert_eq!(
             state.quick_look, before,
             "a refused look leaves the band alone"
+        );
+    }
+
+    /// A SQLite session on `:memory:` with its own config directory, under the engine's test lock —
+    /// `Session::new` reads the store, and two tests must not share one `NOOK_CONFIG_DIR`.
+    fn import_session(
+        name: &str,
+    ) -> (
+        std::sync::MutexGuard<'static, ()>,
+        Session,
+        std::path::PathBuf,
+    ) {
+        let guard = nook_engine::test_lock();
+        let dir =
+            std::env::temp_dir().join(format!("nook-import-wizard-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("the scratch dir");
+        std::env::set_var("NOOK_CONFIG_DIR", &dir);
+        let mut session = Session::new();
+        session
+            .conns
+            .push(Conn::new(nook_core::ConnectionConfig::sqlite(":memory:")));
+        session.active_conn = Some(0);
+        nook_engine::cmd::open_now(&mut session, 0).expect("the in-memory database opens");
+        (guard, session, dir)
+    }
+
+    #[test]
+    fn mapping_entries_keeps_identity_and_drops_skips() {
+        let mut wizard = ImportWizard::new(Some(0));
+        wizard.mapping.insert("id".into(), "id".into());
+        wizard.mapping.insert("mail".into(), "email".into());
+        wizard.mapping.insert("joined".into(), String::new());
+        // The engine reads a mapping as the whole column list, so an untouched column has to be in
+        // the list or the import would drop it.
+        assert_eq!(wizard.mapping_entries(), vec!["id=id", "mail=email"]);
+    }
+
+    #[test]
+    fn skipping_every_column_disarms_import() {
+        let mut wizard = ImportWizard::new(Some(0));
+        wizard.path = "/tmp/p.csv".into();
+        wizard.table = "people".into();
+        wizard.report = Some(serde_json::json!({"target_exists": true}));
+        wizard.mapping.insert("id".into(), String::new());
+        // The engine reads an empty mapping as "map by name" — the opposite of what the editor
+        // shows — so an import with every column skipped must not fire at all.
+        assert!(!wizard.can_import(), "{wizard:?}");
+        wizard.mapping.insert("id".into(), "id".into());
+        assert!(wizard.can_import(), "{wizard:?}");
+    }
+
+    /// The bug this exists to prevent: renaming one column used to drop every other one, because
+    /// only the renamed pairs were sent and the engine takes a mapping as the whole column list.
+    #[test]
+    fn a_renamed_column_keeps_the_other_columns() {
+        let (_guard, mut session, dir) = import_session("rename");
+        session
+            .run(
+                "sql.run",
+                serde_json::json!({
+                    "sql": "CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT NOT NULL, joined TEXT)",
+                }),
+            )
+            .expect("the fixture schema");
+        let path = dir.join("p.csv");
+        std::fs::write(&path, "id,mail,joined\n1,a@b.c,2024-01-01\n").expect("write csv");
+
+        let mut wizard = ImportWizard::new(Some(0));
+        wizard.path = path.to_string_lossy().into_owned();
+        wizard.table = "people".into();
+        wizard.dry_run(&mut session);
+        assert_eq!(wizard.error, None, "{wizard:?}");
+        assert_eq!(
+            wizard.mapping.get("mail").map(String::as_str),
+            Some(""),
+            "a column the table lacks starts skipped: {wizard:?}"
+        );
+        wizard.mapping.insert("mail".into(), "email".into());
+        assert!(wizard.import(&mut session), "{wizard:?}");
+
+        let out = session
+            .run(
+                "sql.run",
+                serde_json::json!({"sql": "SELECT id, email, joined FROM people"}),
+            )
+            .expect("read back");
+        assert_eq!(out["objects"][0]["id"], serde_json::json!(1), "{out}");
+        assert_eq!(
+            out["objects"][0]["email"],
+            serde_json::json!("a@b.c"),
+            "{out}"
+        );
+        assert_eq!(
+            out["objects"][0]["joined"],
+            serde_json::json!("2024-01-01"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_target_is_refused_before_a_write() {
+        let (_guard, mut session, dir) = import_session("duplicate");
+        session
+            .run(
+                "sql.run",
+                serde_json::json!({
+                    "sql": "CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT NOT NULL, joined TEXT)",
+                }),
+            )
+            .expect("the fixture schema");
+        let path = dir.join("p.csv");
+        std::fs::write(&path, "id,mail,joined\n1,a@b.c,2024-01-01\n").expect("write csv");
+
+        let mut wizard = ImportWizard::new(Some(0));
+        wizard.path = path.to_string_lossy().into_owned();
+        wizard.table = "people".into();
+        wizard.dry_run(&mut session);
+        assert_eq!(wizard.error, None, "{wizard:?}");
+        wizard.mapping.insert("id".into(), "email".into());
+        wizard.mapping.insert("mail".into(), "email".into());
+        wizard.dry_run(&mut session);
+        assert!(
+            wizard
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("two sources map to 'email'"),
+            "{wizard:?}"
+        );
+        assert!(wizard.report.is_none(), "{wizard:?}");
+        assert!(!wizard.can_import(), "{wizard:?}");
+
+        let out = session
+            .run(
+                "sql.run",
+                serde_json::json!({"sql": "SELECT COUNT(*) AS n FROM people"}),
+            )
+            .expect("count");
+        assert_eq!(out["objects"][0]["n"], serde_json::json!(0), "{out}");
+    }
+
+    #[test]
+    fn a_new_table_imports_without_a_mapping() {
+        let (_guard, mut session, dir) = import_session("create");
+        let path = dir.join("p.csv");
+        std::fs::write(&path, "id,mail\n1,a@b.c\n").expect("write csv");
+
+        let mut wizard = ImportWizard::new(Some(0));
+        wizard.path = path.to_string_lossy().into_owned();
+        wizard.table = "new_people".into();
+        wizard.dry_run(&mut session);
+        assert_eq!(wizard.error, None, "{wizard:?}");
+        assert_eq!(
+            wizard
+                .report
+                .as_ref()
+                .and_then(|report| report["target_exists"].as_bool()),
+            Some(false),
+            "{wizard:?}"
+        );
+        assert!(
+            wizard.mapping.is_empty(),
+            "a table that does not exist has no mapping to edit: {wizard:?}"
+        );
+        assert!(wizard.import(&mut session), "{wizard:?}");
+
+        let out = session
+            .run(
+                "sql.run",
+                serde_json::json!({"sql": "SELECT id, mail FROM new_people"}),
+            )
+            .expect("read back");
+        assert_eq!(
+            out["objects"][0]["mail"],
+            serde_json::json!("a@b.c"),
+            "{out}"
         );
     }
 }

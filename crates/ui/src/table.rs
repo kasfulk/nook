@@ -5,6 +5,9 @@
 //! Layout: horizontal scroll wraps the header *and* the body so they move together while the header
 //! stays put vertically; the body scrolls on its own below it.
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
 use egui::{Align2, Color32, CornerRadius, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 use nook_core::Value;
 
@@ -52,12 +55,85 @@ impl TableColumn {
 
     fn numeric(&self) -> bool {
         let t = self.type_name.to_ascii_uppercase();
-        [
-            "INT", "SERIAL", "NUMERIC", "DECIMAL", "REAL", "DOUBLE", "FLOAT", "MONEY",
-        ]
-        .iter()
-        .any(|k| t.contains(k))
+        NUMERIC_KEYWORDS.iter().any(|k| t.contains(k))
     }
+}
+
+/// The declared-type keywords that make a column numeric. One list, because the typed-column check
+/// and the cell class have to agree on what counts as a number.
+const NUMERIC_KEYWORDS: &[&str] = &[
+    "INT", "SERIAL", "NUMERIC", "DECIMAL", "REAL", "DOUBLE", "FLOAT", "MONEY",
+];
+
+/// The class a cell belongs to. The declared type decides first — SQLite hands a `boolean` or a
+/// `date` over as an integer or text — and the value decides when the type says nothing (a computed
+/// column in a result set).
+fn type_class(value: &Value, type_name: &str) -> Option<&'static str> {
+    if matches!(value, Value::Null) {
+        return None;
+    }
+    let name = type_name.to_ascii_uppercase();
+    let has = |keys: &[&str]| keys.iter().any(|k| name.contains(k));
+    if has(&["BOOL"]) {
+        return Some("boolean");
+    }
+    if has(&["DATE", "TIME", "INTERVAL"]) {
+        return Some("date");
+    }
+    if has(&["JSON"]) {
+        return Some("json");
+    }
+    if has(&["BLOB", "BYTEA", "BINARY", "IMAGE"]) {
+        return Some("blob");
+    }
+    if has(NUMERIC_KEYWORDS) {
+        return Some("number");
+    }
+    Some(match value {
+        Value::Int(_) | Value::UInt(_) | Value::Float(_) => "number",
+        Value::Bool(_) => "boolean",
+        Value::Date(_) | Value::Time(_) | Value::Timestamp(_) => "date",
+        Value::Json(_) => "json",
+        Value::Bytes(_) => "blob",
+        Value::Text(_) | Value::Null => return None,
+    })
+}
+
+/// A palette name as the theme's own colour, so a class can never paint a colour the tokens do not
+/// vouch for.
+fn token_colour(tokens: &Tokens, name: &str) -> Option<Color32> {
+    Some(match name {
+        "text" => tokens.text,
+        "text_dim" => tokens.text_dim,
+        "text_faint" => tokens.text_faint,
+        "accent" => tokens.accent,
+        "info" => tokens.info,
+        "ok" => tokens.ok,
+        "warn" => tokens.warn,
+        "error" => tokens.error,
+        _ => return None,
+    })
+}
+
+// The frame's class→colour map, set once per frame next to `strings::set_locale`: the table widget
+// has no settings handle, and threading the map through every caller would be a worse trade than
+// one process-global the frame owns.
+static TYPE_COLOURS: LazyLock<Mutex<Arc<BTreeMap<String, String>>>> =
+    LazyLock::new(|| Mutex::new(Arc::new(nook_engine::default_type_colors())));
+
+/// Record the class colours for this frame. Called once per frame, before anything paints.
+pub fn set_type_colours(colours: &BTreeMap<String, String>) {
+    let mut slot = TYPE_COLOURS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Arc::new(colours.clone());
+}
+
+fn type_colours() -> Arc<BTreeMap<String, String>> {
+    TYPE_COLOURS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 /// Per-table view state that has to survive across frames.
@@ -470,6 +546,8 @@ pub fn show(
                         }
 
                         let mut x = row_rect.left() + gutter_w;
+                        // One lock and one Arc clone per row, not per cell.
+                        let colours = type_colours();
                         for (column_index, column) in view.columns.iter().enumerate() {
                             // Hidden: advance the slot, paint and interact nothing. The x
                             // cursor moves by zero, so the next visible column stays put.
@@ -573,10 +651,16 @@ pub fn show(
                                     && view.foreign_keys.iter().any(|fk| fk == &column.name);
                                 let colour = match &value {
                                     Value::Null => tokens.text_faint,
-                                    Value::Bytes(_) => tokens.info,
                                     _ if is_link || is_url => tokens.accent,
                                     _ if dirty => tokens.dirty_text,
-                                    _ => tokens.text,
+                                    // A selected cell sits on `selection`, where the class colours
+                                    // do not clear the contrast floor: the block reads in body
+                                    // text, and the tint returns when the selection moves.
+                                    _ if in_rect => tokens.text,
+                                    _ => type_class(&value, &column.type_name)
+                                        .and_then(|class| colours.get(class))
+                                        .and_then(|name| token_colour(tokens, name))
+                                        .unwrap_or(tokens.text),
                                 };
                                 let font = tokens.mono(12.5);
                                 let max = cell.width() - CELL_PAD * 2.0;
@@ -873,6 +957,65 @@ fn head(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cell_belongs_to_the_class_its_value_or_its_column_names() {
+        assert_eq!(type_class(&Value::Int(1), "TEXT"), Some("number"));
+        assert_eq!(type_class(&Value::Bool(true), ""), Some("boolean"));
+        assert_eq!(
+            type_class(&Value::Timestamp("2026-01-02".into()), ""),
+            Some("date")
+        );
+        assert_eq!(type_class(&Value::Json("{}".into()), ""), Some("json"));
+        assert_eq!(type_class(&Value::Bytes(vec![0]), ""), Some("blob"));
+        assert_eq!(
+            type_class(&Value::Text("1".into()), "BIGINT"),
+            Some("number")
+        );
+        assert_eq!(
+            type_class(&Value::Text("2026-01-02".into()), "date"),
+            Some("date")
+        );
+        assert_eq!(
+            type_class(&Value::Text("x".into()), "BOOLEAN"),
+            Some("boolean")
+        );
+        assert_eq!(type_class(&Value::Text("x".into()), "VARCHAR(80)"), None);
+        assert_eq!(type_class(&Value::Null, "INT"), None);
+        // SQLite hands a `boolean`/`date` column over as an integer, a `json` one as text: the
+        // declared type names the class, not the value the driver chose.
+        assert_eq!(type_class(&Value::Int(1), "boolean"), Some("boolean"));
+        assert_eq!(type_class(&Value::Text("{}".into()), "json"), Some("json"));
+        assert_eq!(type_class(&Value::Int(1), "INTEGER"), Some("number"));
+    }
+
+    #[test]
+    fn a_class_paints_its_colour_and_falls_back_to_body_text() {
+        let tokens = Tokens::of("dark");
+        let colours = nook_engine::default_type_colors();
+        assert_eq!(
+            colours
+                .get("blob")
+                .and_then(|name| token_colour(&tokens, name)),
+            Some(tokens.info)
+        );
+        assert_eq!(
+            colours
+                .get("number")
+                .and_then(|name| token_colour(&tokens, name)),
+            Some(tokens.text)
+        );
+        assert_eq!(token_colour(&tokens, "chartreuse"), None);
+
+        let mut chosen = BTreeMap::new();
+        chosen.insert("number".to_owned(), "accent".to_owned());
+        assert_eq!(
+            chosen
+                .get("number")
+                .and_then(|name| token_colour(&tokens, name)),
+            Some(tokens.accent)
+        );
+    }
 
     /// A headless frame the way the app drives one: no texture uploads, one screen rect.
     fn screen(events: Vec<egui::Event>) -> egui::RawInput {

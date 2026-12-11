@@ -6,7 +6,7 @@ use nook_engine::{Level, Session};
 use crate::app::{BlobEditor, FilterForm, QuickLook, RowJson, UiState};
 use crate::strings::tr;
 use crate::table::{TableColumn, TableEvent, TableView};
-use crate::theme::{self as design, Tokens};
+use crate::theme::{self as design, Mark, Tokens};
 
 /// The form band's columns: the name box, the `PK` badge, the value field, the `NULL` button. Fixed
 /// so the fields of every row start at the same x, whatever the record holds.
@@ -114,7 +114,14 @@ pub fn show(
     let error = tab.grid.error.clone();
     let conn = tab.conn;
     let pending = pending_statements.len();
-    let editable = tab.grid.editable();
+    // A read-only profile is a closed door even with a key: the drivers refuse the write at apply,
+    // so the grid says so here rather than letting a user stage an edit that cannot land.
+    let read_only_profile = tab
+        .conn
+        .and_then(|conn| session.conns.get(conn))
+        .map(|conn| conn.cfg.read_only)
+        .unwrap_or(false);
+    let editable = tab.grid.editable() && !read_only_profile;
     let filter_count = tab.grid.filter_count();
     let counts = tab.grid.pending_counts();
     // The rectangle the widget paints, read from the same `TableState` the pointer drags write.
@@ -172,15 +179,27 @@ pub fn show(
             }
             design::divider(ui, tokens);
 
-            if design::ghost_button(ui, tokens, "First", true)
-                .on_hover_text("First page")
-                .clicked()
+            if design::ghost_button(
+                ui,
+                tokens,
+                "First",
+                Some(Mark::Glyph(crate::icons::Glyph::ChevronsLeft)),
+                true,
+            )
+            .on_hover_text("First page")
+            .clicked()
             {
                 command = Some(("grid.firstPage", serde_json::json!({})));
             }
-            if design::ghost_button(ui, tokens, "Prev", true)
-                .on_hover_text("Previous page")
-                .clicked()
+            if design::ghost_button(
+                ui,
+                tokens,
+                "Prev",
+                Some(Mark::Glyph(crate::icons::Glyph::ChevronLeft)),
+                true,
+            )
+            .on_hover_text("Previous page")
+            .clicked()
             {
                 command = Some(("grid.prevPage", serde_json::json!({})));
             }
@@ -194,15 +213,27 @@ pub fn show(
                 format!("page {}", page + 1)
             };
             ui.label(RichText::new(page_label).size(12.0).color(tokens.text_dim));
-            if design::ghost_button(ui, tokens, "Next", true)
-                .on_hover_text("Next page")
-                .clicked()
+            if design::ghost_button(
+                ui,
+                tokens,
+                "Next",
+                Some(Mark::Glyph(crate::icons::Glyph::ChevronRight)),
+                true,
+            )
+            .on_hover_text("Next page")
+            .clicked()
             {
                 command = Some(("grid.nextPage", serde_json::json!({})));
             }
-            if design::ghost_button(ui, tokens, "Last", true)
-                .on_hover_text("Last page")
-                .clicked()
+            if design::ghost_button(
+                ui,
+                tokens,
+                "Last",
+                Some(Mark::Glyph(crate::icons::Glyph::ChevronsRight)),
+                true,
+            )
+            .on_hover_text("Last page")
+            .clicked()
             {
                 command = Some(("grid.lastPage", serde_json::json!({})));
             }
@@ -220,15 +251,27 @@ pub fn show(
                         }
                     }
                 });
-            if design::ghost_button(ui, tokens, "Count", true)
-                .on_hover_text("Ask the server how many rows the table holds")
-                .clicked()
+            if design::ghost_button(
+                ui,
+                tokens,
+                "Count",
+                Some(Mark::Glyph(crate::icons::Glyph::Sigma)),
+                true,
+            )
+            .on_hover_text("Ask the server how many rows the table holds")
+            .clicked()
             {
                 command = Some(("grid.countRows", serde_json::json!({})));
             }
-            if design::ghost_button(ui, tokens, tr("Refresh"), true)
-                .on_hover_text("Reload this page")
-                .clicked()
+            if design::ghost_button(
+                ui,
+                tokens,
+                tr("Refresh"),
+                Some(Mark::Glyph(crate::icons::Glyph::Refresh)),
+                true,
+            )
+            .on_hover_text("Reload this page")
+            .clicked()
             {
                 reload = true;
             }
@@ -236,24 +279,42 @@ pub fn show(
             design::divider(ui, tokens);
             // The three mutating actions follow the same `editable` flag the widget does: on a grid
             // the engine would refuse, the design's read-only frame keeps only Filter and Export.
-            if design::ghost_button(ui, tokens, "+ Row", editable)
-                .on_hover_text("Append an empty row")
-                .clicked()
+            if design::ghost_button(
+                ui,
+                tokens,
+                "+ Row",
+                Some(Mark::Glyph(crate::icons::Glyph::ListPlus)),
+                editable,
+            )
+            .on_hover_text("Append an empty row")
+            .clicked()
             {
                 command = Some(("grid.insertRow", serde_json::json!({"values": {}})));
             }
             let selected_row = state.table(tab_index).selected.map(|(r, _)| r);
-            if design::ghost_button(ui, tokens, "Duplicate", editable && selected_row.is_some())
-                .on_hover_text("Copy the selected row")
-                .clicked()
+            if design::ghost_button(
+                ui,
+                tokens,
+                "Duplicate",
+                Some(Mark::Glyph(crate::icons::Glyph::Copy)),
+                editable && selected_row.is_some(),
+            )
+            .on_hover_text("Copy the selected row")
+            .clicked()
             {
                 if let Some(row) = selected_row {
                     command = Some(("grid.duplicateRow", serde_json::json!({"row": row})));
                 }
             }
-            if design::ghost_button(ui, tokens, tr("Delete"), editable && selected_row.is_some())
-                .on_hover_text("Mark the selected row for deletion")
-                .clicked()
+            if design::ghost_button(
+                ui,
+                tokens,
+                tr("Delete"),
+                Some(Mark::Glyph(crate::icons::Glyph::Trash)),
+                editable && selected_row.is_some(),
+            )
+            .on_hover_text("Mark the selected row for deletion")
+            .clicked()
             {
                 if let Some(row) = selected_row {
                     command = Some(("grid.deleteRow", serde_json::json!({"row": row})));
@@ -262,27 +323,45 @@ pub fn show(
             // Bulk edit over the phase-3 rectangle: the rows the drag covered, one column at a
             // time. The engine stages one pending edit per row through the same path the inline
             // editor uses, so Apply is still one transaction.
-            if design::ghost_button(ui, tokens, "Set column", editable && bulk_rows > 1)
-                .on_hover_text(format!(
-                    "Set one column across the {bulk_rows} selected rows"
-                ))
-                .clicked()
+            if design::ghost_button(
+                ui,
+                tokens,
+                "Set column",
+                Some(Mark::Glyph(crate::icons::Glyph::Pencil)),
+                editable && bulk_rows > 1,
+            )
+            .on_hover_text(format!(
+                "Set one column across the {bulk_rows} selected rows"
+            ))
+            .clicked()
             {
                 state.bulk_edit = Some((tab_index, String::new(), String::new()));
             }
 
             // Form view: one record as a vertical form. A flag on the UI state, not the engine's:
             // the engine command is stateless and reads whatever row it is handed.
-            if design::ghost_button(ui, tokens, "Form", true)
-                .on_hover_text("Show the selected record as a form")
-                .clicked()
+            if design::ghost_button(
+                ui,
+                tokens,
+                "Form",
+                Some(Mark::Glyph(crate::icons::Glyph::List)),
+                true,
+            )
+            .on_hover_text("Show the selected record as a form")
+            .clicked()
             {
                 state.form_view = !state.form_view;
             }
             // Row JSON: the same record as a document, with its foreign keys expanded one level.
-            if design::ghost_button(ui, tokens, "JSON", true)
-                .on_hover_text("Show the selected record as JSON, with its foreign keys expanded")
-                .clicked()
+            if design::ghost_button(
+                ui,
+                tokens,
+                "JSON",
+                Some(Mark::Glyph(crate::icons::Glyph::Braces)),
+                true,
+            )
+            .on_hover_text("Show the selected record as JSON, with its foreign keys expanded")
+            .clicked()
             {
                 if state.row_json.is_some() {
                     state.row_json = None;
@@ -344,7 +423,7 @@ pub fn show(
         egui::Align::Center,
         |ui| {
             for (position, condition) in conditions.iter().enumerate() {
-                let label = condition_label(condition);
+                let label = crate::builder::condition_label(condition);
                 if design::chip(ui, tokens, &label, tokens.text)
                     .on_hover_text("Click to remove this condition")
                     .interact(egui::Sense::click())
@@ -358,18 +437,15 @@ pub fn show(
                     .on_hover_text("A WHERE clause typed by hand; Clear all removes it");
             }
             if state.filter_form.is_some() {
-                if let Some(form) = filter_form_ui(ui, tokens, &columns, state) {
-                    match form {
-                        FilterFormOutcome::Apply(filter) => {
-                            let mut next = conditions.clone();
-                            next.push(filter);
-                            apply_conditions = Some(next);
-                            // The form did its job: leaving it open would let a second click add
-                            // the same condition again.
-                            state.filter_form = None;
-                        }
-                        FilterFormOutcome::Close => state.filter_form = None,
-                    }
+                if let Some(filter) =
+                    crate::builder::filter_form_ui(ui, tokens, &columns, &mut state.filter_form)
+                {
+                    let mut next = conditions.clone();
+                    next.push(filter);
+                    apply_conditions = Some(next);
+                    // The form did its job: leaving it open would let a second click add
+                    // the same condition again.
+                    state.filter_form = None;
                 }
             } else {
                 let add = egui::Frame::new()
@@ -395,26 +471,43 @@ pub fn show(
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if filter_count > 0
-                    && design::accent_button(ui, tokens, "Clear all", true).clicked()
+                    && design::accent_button(
+                        ui,
+                        tokens,
+                        "Clear all",
+                        Some(Mark::Glyph(crate::icons::Glyph::FilterX)),
+                        true,
+                    )
+                    .clicked()
                 {
                     state.filter_edit.clear();
                     state.filter_form = None;
                     command = Some(("grid.clearFilter", serde_json::json!({})));
                 }
                 if filter_count > 0
-                    && design::ghost_button(ui, tokens, "View SQL", true)
-                        .on_hover_text(
-                            "Show the WHERE these conditions compile to and how many rows it \
+                    && design::ghost_button(
+                        ui,
+                        tokens,
+                        "View SQL",
+                        Some(Mark::Glyph(crate::icons::Glyph::FileCode)),
+                        true,
+                    )
+                    .on_hover_text(
+                        "Show the WHERE these conditions compile to and how many rows it \
                              selects",
-                        )
-                        .clicked()
+                    )
+                    .clicked()
                 {
                     state.filter_sql_open = !state.filter_sql_open;
                     if state.filter_sql_open {
                         // The band is painted from the engine's answer, which needs a round trip;
                         // the closure only asks for it, because the session is borrowed here.
-                        preview_wanted =
-                            Some(conditions.iter().map(condition_json).collect::<Vec<_>>());
+                        preview_wanted = Some(
+                            conditions
+                                .iter()
+                                .map(crate::builder::condition_json)
+                                .collect::<Vec<_>>(),
+                        );
                     } else {
                         state.filter_preview = None;
                     }
@@ -440,7 +533,7 @@ pub fn show(
     if let Some(next) = apply_conditions {
         command = Some((
             "grid.filters",
-            serde_json::json!({ "filters": next.iter().map(condition_json).collect::<Vec<_>>() }),
+            serde_json::json!({ "filters": next.iter().map(crate::builder::condition_json).collect::<Vec<_>>() }),
         ));
     }
     design::band_hairline(ui, tokens, fchips);
@@ -519,7 +612,15 @@ pub fn show(
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let ready = !column.is_empty() && bulk_rows > 1;
-                        if design::primary_button(ui, tokens, "Stage", ready).clicked() {
+                        if design::primary_button(
+                            ui,
+                            tokens,
+                            "Stage",
+                            Some(Mark::Glyph(crate::icons::Glyph::ListChecks)),
+                            ready,
+                        )
+                        .clicked()
+                        {
                             command = Some((
                                 "grid.bulkEdit",
                                 serde_json::json!({
@@ -529,7 +630,15 @@ pub fn show(
                                 }),
                             ));
                         }
-                        if design::ghost_button(ui, tokens, tr("Close"), true).clicked() {
+                        if design::ghost_button(
+                            ui,
+                            tokens,
+                            tr("Close"),
+                            Some(Mark::Glyph(crate::icons::Glyph::X)),
+                            true,
+                        )
+                        .clicked()
+                        {
                             state.bulk_edit = None;
                         }
                     });
@@ -547,10 +656,26 @@ pub fn show(
             "Query failed — could not read page 1",
             e,
             |ui| {
-                if design::accent_button(ui, tokens, "Retry", true).clicked() {
+                if design::accent_button(
+                    ui,
+                    tokens,
+                    "Retry",
+                    Some(Mark::Glyph(crate::icons::Glyph::RotateCcw)),
+                    true,
+                )
+                .clicked()
+                {
                     reload = true;
                 }
-                if design::ghost_button(ui, tokens, "Details", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Details",
+                    Some(Mark::Glyph(crate::icons::Glyph::Info)),
+                    true,
+                )
+                .clicked()
+                {
                     state.log_open = true;
                 }
             },
@@ -569,6 +694,7 @@ pub fn show(
             error.is_some(),
             tab.grid.table.is_some(),
             tab.grid.columns.len(),
+            read_only_profile,
         );
         // The no-primary-key case has a way out: the design tab, where the key can be set.
         let keyless = tab.grid.table.is_some()
@@ -577,10 +703,27 @@ pub fn show(
             && tab.grid.primary_key.is_empty();
         let mut open_design = false;
         design::ro_banner(ui, tokens, title, text, |ui| {
-            if keyless && design::ghost_button(ui, tokens, "Open design table", true).clicked() {
+            if keyless
+                && design::ghost_button(
+                    ui,
+                    tokens,
+                    "Open design table",
+                    Some(Mark::Glyph(crate::icons::Glyph::Pencil)),
+                    true,
+                )
+                .clicked()
+            {
                 open_design = true;
             }
-            if design::ghost_button(ui, tokens, "Reload", true).clicked() {
+            if design::ghost_button(
+                ui,
+                tokens,
+                "Reload",
+                Some(Mark::Glyph(crate::icons::Glyph::Refresh)),
+                true,
+            )
+            .clicked()
+            {
                 reload = true;
             }
         });
@@ -885,19 +1028,51 @@ pub fn show(
     if empty != EmptyState::None && !specs.is_empty() {
         match empty {
             EmptyState::NoMatch => empty_block(ui, tokens, &title, body, |ui| {
-                if design::accent_button(ui, tokens, "Clear all filters", true).clicked() {
+                if design::accent_button(
+                    ui,
+                    tokens,
+                    "Clear all filters",
+                    Some(Mark::Glyph(crate::icons::Glyph::FilterX)),
+                    true,
+                )
+                .clicked()
+                {
                     state.filter_edit.clear();
                     command = Some(("grid.clearFilter", serde_json::json!({})));
                 }
-                if design::ghost_button(ui, tokens, tr("Refresh"), true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    tr("Refresh"),
+                    Some(Mark::Glyph(crate::icons::Glyph::Refresh)),
+                    true,
+                )
+                .clicked()
+                {
                     reload = true;
                 }
             }),
             EmptyState::NoRows => empty_block(ui, tokens, &title, body, |ui| {
-                if design::accent_button(ui, tokens, "+ Row", editable).clicked() {
+                if design::accent_button(
+                    ui,
+                    tokens,
+                    "+ Row",
+                    Some(Mark::Glyph(crate::icons::Glyph::ListPlus)),
+                    editable,
+                )
+                .clicked()
+                {
                     command = Some(("grid.insertRow", serde_json::json!({"values": {}})));
                 }
-                if design::ghost_button(ui, tokens, tr("Refresh"), true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    tr("Refresh"),
+                    Some(Mark::Glyph(crate::icons::Glyph::Refresh)),
+                    true,
+                )
+                .clicked()
+                {
                     reload = true;
                 }
             }),
@@ -928,7 +1103,15 @@ pub fn show(
                                 .size(11.5)
                                 .color(tokens.text_faint),
                         );
-                        if design::ghost_button(ui, tokens, "Set NULL", true).clicked() {
+                        if design::ghost_button(
+                            ui,
+                            tokens,
+                            "Set NULL",
+                            Some(Mark::Glyph(crate::icons::Glyph::CircleOff)),
+                            true,
+                        )
+                        .clicked()
+                        {
                             command = Some((
                                 "grid.setNull",
                                 serde_json::json!({"row": row, "column": name}),
@@ -940,7 +1123,15 @@ pub fn show(
                     // Quick Look is read-only, so every grid offers it. The record is captured
                     // here, once: the band paints a stored string, so a large blob is not
                     // re-hex-dumped on every repaint.
-                    if design::ghost_button(ui, tokens, "Quick Look", true).clicked() {
+                    if design::ghost_button(
+                        ui,
+                        tokens,
+                        "Quick Look",
+                        Some(Mark::Glyph(crate::icons::Glyph::Eye)),
+                        true,
+                    )
+                    .clicked()
+                    {
                         state.quick_look = Some(quick_look_record(session, tab_index, row, &name));
                     }
                 }
@@ -1044,10 +1235,26 @@ pub fn show(
                 tokens.info,
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if design::ghost_button(ui, tokens, tr("Close"), true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    tr("Close"),
+                    Some(Mark::Glyph(crate::icons::Glyph::X)),
+                    true,
+                )
+                .clicked()
+                {
                     close = true;
                 }
-                if design::primary_button(ui, tokens, tr("Save"), true).clicked() {
+                if design::primary_button(
+                    ui,
+                    tokens,
+                    tr("Save"),
+                    Some(Mark::Glyph(crate::icons::Glyph::Save)),
+                    true,
+                )
+                .clicked()
+                {
                     save = true;
                 }
             });
@@ -1121,10 +1328,26 @@ pub fn show(
             );
             design::tag_lite(ui, tokens, "one level");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if design::ghost_button(ui, tokens, tr("Close"), true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    tr("Close"),
+                    Some(Mark::Glyph(crate::icons::Glyph::X)),
+                    true,
+                )
+                .clicked()
+                {
                     state.row_json = None;
                 }
-                if design::ghost_button(ui, tokens, "Copy", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Copy",
+                    Some(Mark::Glyph(crate::icons::Glyph::Copy)),
+                    true,
+                )
+                .clicked()
+                {
                     ui.ctx().copy_text(panel.text.clone());
                 }
             });
@@ -1160,15 +1383,38 @@ pub fn show(
                 ui.label(RichText::new(note).size(11.5).color(tokens.warn));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if design::ghost_button(ui, tokens, tr("Close"), true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    tr("Close"),
+                    Some(Mark::Glyph(crate::icons::Glyph::X)),
+                    true,
+                )
+                .clicked()
+                {
                     state.quick_look = None;
                 }
-                if design::ghost_button(ui, tokens, "Copy", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Copy",
+                    Some(Mark::Glyph(crate::icons::Glyph::Copy)),
+                    true,
+                )
+                .clicked()
+                {
                     ui.ctx().copy_text(look.text.clone());
                 }
                 // A BLOB is the one value the inline editor cannot type: hex is the way in.
                 if look.kind == "bytes"
-                    && design::ghost_button(ui, tokens, "Edit hex", true).clicked()
+                    && design::ghost_button(
+                        ui,
+                        tokens,
+                        "Edit hex",
+                        Some(Mark::Glyph(crate::icons::Glyph::Binary)),
+                        true,
+                    )
+                    .clicked()
                 {
                     open_blob = Some((look.row, look.column.clone()));
                 }
@@ -1221,12 +1467,18 @@ pub fn show(
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if design::ghost_button(ui, tokens, "Edit", true)
-                                        .on_hover_text(
-                                            "Change this statement's value; it is mapped back to \
+                                    if design::ghost_button(
+                                        ui,
+                                        tokens,
+                                        "Edit",
+                                        Some(Mark::Glyph(crate::icons::Glyph::Pencil)),
+                                        true,
+                                    )
+                                    .on_hover_text(
+                                        "Change this statement's value; it is mapped back to \
                                              the pending edit",
-                                        )
-                                        .clicked()
+                                    )
+                                    .clicked()
                                     {
                                         state.raw_edit = Some((tab_index, sql.clone()));
                                     }
@@ -1255,6 +1507,7 @@ pub fn show(
                             ui,
                             tokens,
                             &design::apply_changes_label(pending),
+                            None,
                             true,
                         )
                         .on_hover_text("Run the pending statements in one transaction")
@@ -1262,15 +1515,27 @@ pub fn show(
                         {
                             command = Some(("grid.apply", serde_json::json!({})));
                         }
-                        if design::ghost_button(ui, tokens, "Revert", true)
-                            .on_hover_text("Throw the pending statements away")
-                            .clicked()
+                        if design::ghost_button(
+                            ui,
+                            tokens,
+                            "Revert",
+                            Some(Mark::Glyph(crate::icons::Glyph::RotateCcw)),
+                            true,
+                        )
+                        .on_hover_text("Throw the pending statements away")
+                        .clicked()
                         {
                             command = Some(("grid.revert", serde_json::json!({})));
                         }
-                        if design::ghost_button(ui, tokens, "Copy to SQL", true)
-                            .on_hover_text("Copy the pending statements to the clipboard")
-                            .clicked()
+                        if design::ghost_button(
+                            ui,
+                            tokens,
+                            "Copy to SQL",
+                            Some(Mark::Glyph(crate::icons::Glyph::Copy)),
+                            true,
+                        )
+                        .on_hover_text("Copy the pending statements to the clipboard")
+                        .clicked()
                         {
                             // Every statement already ends in `;`, so they are joined by a newline:
                             // a `;` separator would leave an empty statement between each pair.
@@ -1308,10 +1573,26 @@ pub fn show(
                     }
                     let edited = text;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if design::primary_button(ui, tokens, "Set", true).clicked() {
+                        if design::primary_button(
+                            ui,
+                            tokens,
+                            "Set",
+                            Some(Mark::Glyph(crate::icons::Glyph::Check)),
+                            true,
+                        )
+                        .clicked()
+                        {
                             command = Some(("grid.rawMode", serde_json::json!({ "sql": edited })));
                         }
-                        if design::ghost_button(ui, tokens, tr("Close"), true).clicked() {
+                        if design::ghost_button(
+                            ui,
+                            tokens,
+                            tr("Close"),
+                            Some(Mark::Glyph(crate::icons::Glyph::X)),
+                            true,
+                        )
+                        .clicked()
+                        {
                             state.raw_edit = None;
                         }
                     });
@@ -1632,7 +1913,15 @@ fn form_band(
         Err(e) => {
             design::band_hairline(ui, tokens, ui.available_rect_before_wrap());
             design::error_band(ui, tokens, "Form view failed", e, |ui| {
-                if design::ghost_button(ui, tokens, "Close form", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Close form",
+                    Some(Mark::Glyph(crate::icons::Glyph::X)),
+                    true,
+                )
+                .clicked()
+                {
                     state.form_view = false;
                 }
             });
@@ -1707,9 +1996,15 @@ fn form_band(
                             // row that dropped it would move the field that follows it.
                             if editable_form
                                 && !f["value"].is_null()
-                                && design::ghost_button(ui, tokens, "NULL", true)
-                                    .on_hover_text("Set this field to NULL")
-                                    .clicked()
+                                && design::ghost_button(
+                                    ui,
+                                    tokens,
+                                    "NULL",
+                                    Some(Mark::Glyph(crate::icons::Glyph::CircleOff)),
+                                    true,
+                                )
+                                .on_hover_text("Set this field to NULL")
+                                .clicked()
                             {
                                 command = Some((
                                     "grid.setNull",
@@ -1811,6 +2106,7 @@ fn read_only_note(
     failed: bool,
     bound: bool,
     schema_columns: usize,
+    read_only_profile: bool,
 ) -> (&'static str, &'static str) {
     if !bound {
         (
@@ -1827,152 +2123,16 @@ fn read_only_note(
             "Editing is disabled — the table's columns are unknown",
             "Reopen the table from the tree so Nook can read its shape, then edit it.",
         )
+    } else if read_only_profile {
+        (
+            "Editing is disabled — this connection is read-only",
+            "The profile is marked read-only, so every write is refused at the server. Select, copy and export stay available; clear the flag in the connection's settings to edit.",
+        )
     } else {
         (
             "Editing is disabled — this table has no primary key",
             "Without a unique key Nook cannot identify the single row to update or delete. Selection, copy and export stay available; run an UPDATE in the query editor if you really mean it.",
         )
-    }
-}
-
-/// `.fchips`' right-hand fact. `grid.countRows` is the only command that fills `GridState::total_rows`,
-/// and `grid.filter`, `grid.clearFilter` and `grid.sort` clear it again because they change which rows
-/// the grid is asking for — so there is no count to print until the server has counted, and the honest
-/// fact is the page in hand rather than a match total that is really just this page's length.
-/// What a filter chip says: the condition as a person reads it, not as SQL. The value is shown
-/// verbatim so a chip never hides what will be sent.
-fn condition_label(condition: &nook_engine::filter::Filter) -> String {
-    let value = match &condition.value {
-        None => String::new(),
-        Some(serde_json::Value::Array(items)) => items
-            .iter()
-            .map(scalar_label)
-            .collect::<Vec<_>>()
-            .join(", "),
-        Some(other) => scalar_label(other),
-    };
-    match condition.op.as_str() {
-        "is null" | "is not null" => format!("{} {}", condition.column, condition.op),
-        _ => format!("{} {} {}", condition.column, condition.op, value),
-    }
-}
-
-fn scalar_label(v: &serde_json::Value) -> String {
-    match v {
-        serde_json::Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
-/// The condition back as the JSON `grid.filters` takes, so removing a chip re-sends the rest
-/// through the same compiler that built them.
-fn condition_json(condition: &nook_engine::filter::Filter) -> serde_json::Value {
-    let mut out = serde_json::json!({
-        "column": condition.column,
-        "op": condition.op,
-    });
-    if let Some(value) = &condition.value {
-        out["value"] = value.clone();
-    }
-    out
-}
-
-enum FilterFormOutcome {
-    /// The user pressed Add: this condition joins the list.
-    Apply(nook_engine::filter::Filter),
-    /// The user pressed Cancel or Escape.
-    Close,
-}
-
-/// The condition builder: a column picker over the grid's own columns, the closed operator list and
-/// one value field. A value typed here is data — the engine quotes it — so the field never parses
-/// SQL and never needs to.
-fn filter_form_ui(
-    ui: &mut egui::Ui,
-    tokens: &Tokens,
-    columns: &[String],
-    state: &mut UiState,
-) -> Option<FilterFormOutcome> {
-    let mut form = state.filter_form.clone()?;
-    let mut outcome = None;
-    egui::ComboBox::from_id_salt("filter-column")
-        .selected_text(if form.column.is_empty() {
-            "column".to_string()
-        } else {
-            form.column.clone()
-        })
-        .width(120.0)
-        .show_ui(ui, |ui| {
-            for column in columns {
-                if ui
-                    .selectable_label(&form.column == column, column)
-                    .clicked()
-                {
-                    form.column = column.clone();
-                }
-            }
-        });
-    egui::ComboBox::from_id_salt("filter-op")
-        .selected_text(if form.op.is_empty() {
-            "op".to_string()
-        } else {
-            form.op.clone()
-        })
-        .width(84.0)
-        .show_ui(ui, |ui| {
-            for op in nook_engine::filter::OPERATORS {
-                if ui.selectable_label(form.op == *op, *op).clicked() {
-                    form.op = (*op).to_string();
-                }
-            }
-        });
-    // `is null` and `is not null` take no value, so the field is not offered for them: a box the
-    // engine ignores is a box that teaches the wrong thing.
-    if !matches!(form.op.as_str(), "is null" | "is not null") {
-        ui.add(
-            egui::TextEdit::singleline(&mut form.value)
-                .desired_width(140.0)
-                .hint_text("value"),
-        );
-    }
-    if design::accent_button(ui, tokens, "Add", true).clicked() {
-        outcome = Some(FilterFormOutcome::Apply(condition_from_form(&form)));
-    }
-    if design::ghost_button(ui, tokens, "Cancel", true).clicked()
-        || ui.input(|i| i.key_pressed(egui::Key::Escape))
-    {
-        outcome = Some(FilterFormOutcome::Close);
-    }
-    if !matches!(outcome, Some(FilterFormOutcome::Close)) {
-        state.filter_form = Some(form);
-    }
-    outcome
-}
-
-/// The condition the form describes. A list operator splits on commas, and `between` needs exactly
-/// two — the compiler refuses what does not fit, so this does not guess a shape.
-fn condition_from_form(form: &crate::app::FilterForm) -> nook_engine::filter::Filter {
-    let op = if form.op.is_empty() {
-        "=".to_string()
-    } else {
-        form.op.clone()
-    };
-    let value = match op.as_str() {
-        "is null" | "is not null" => None,
-        "in" | "between" => Some(serde_json::Value::Array(
-            form.value
-                .split(',')
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-                .map(|v| serde_json::Value::String(v.to_string()))
-                .collect(),
-        )),
-        _ => Some(serde_json::Value::String(form.value.clone())),
-    };
-    nook_engine::filter::Filter {
-        column: form.column.clone(),
-        op,
-        value,
     }
 }
 
@@ -2036,6 +2196,7 @@ mod tests {
             grid.pending.push(nook_engine::PendingEdit {
                 kind: nook_model::EditKind::SetCell,
                 row: 0,
+                before: Vec::new(),
                 column: "email".into(),
                 value: nook_core::Value::text("z@z.z"),
                 insert: Vec::new(),
@@ -2086,14 +2247,19 @@ mod tests {
     fn the_read_only_banner_names_the_reason_the_engine_gave() {
         // The four ways `GridState::editable` comes out false, fed from the schema and the binding —
         // the two facts the caller has — so each branch is reachable from `grid::show`.
-        assert!(read_only_note(false, false, 3)
+        assert!(read_only_note(false, false, 3, false)
             .0
             .contains("not bound to a table"));
-        assert!(read_only_note(true, true, 3).0.contains("did not load"));
-        assert!(read_only_note(false, true, 0)
+        assert!(read_only_note(true, true, 3, false)
+            .0
+            .contains("did not load"));
+        assert!(read_only_note(false, true, 0, false)
             .0
             .contains("columns are unknown"));
-        assert!(read_only_note(false, true, 3).0.contains("no primary key"));
+        assert!(read_only_note(false, true, 3, false)
+            .0
+            .contains("no primary key"));
+        assert!(read_only_note(false, true, 3, true).0.contains("read-only"));
     }
 
     #[test]
@@ -2158,7 +2324,13 @@ mod tests {
                     let toolbar = design::band(ui, &tokens, |ui| {
                         ui.set_min_height(design::TOOLBAR_H);
                         ui.horizontal_centered(|ui| {
-                            let _ = design::ghost_button(ui, &tokens, "Refresh", true);
+                            let _ = design::ghost_button(
+                                ui,
+                                &tokens,
+                                "Refresh",
+                                Some(Mark::Glyph(crate::icons::Glyph::Refresh)),
+                                true,
+                            );
                         });
                     });
                     // The pane's frame carries no margin, so the first band starts at the window's

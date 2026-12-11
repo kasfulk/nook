@@ -11,7 +11,7 @@ use nook_model::ResultSet;
 use crate::app::UiState;
 use crate::icons::{self, Glyph};
 use crate::table::{TableColumn, TableState};
-use crate::theme::{self as design, Tokens};
+use crate::theme::{self as design, Mark, Tokens};
 use crate::views::{self, List};
 
 /// `.ih`: the object header. With the tab strip and the list head it makes the pane head, which
@@ -612,9 +612,15 @@ fn header(ui: &mut egui::Ui, inspector: &Inspector, tokens: &Tokens) -> bool {
             .max_rect(top)
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    let clicked = design::accent_button(&mut top_ui, tokens, "Open data", true)
-        .on_hover_text("Open this object as a data tab")
-        .clicked();
+    let clicked = design::accent_button(
+        &mut top_ui,
+        tokens,
+        "Open data",
+        Some(Mark::Glyph(Glyph::Table)),
+        true,
+    )
+    .on_hover_text("Open this object as a data tab")
+    .clicked();
 
     ui.painter().text(
         egui::pos2(inner.left(), top.bottom() + f32::from(design::S2) + 6.5),

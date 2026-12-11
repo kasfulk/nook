@@ -27,6 +27,56 @@ pub struct RowEdit {
     pub changes: Vec<(String, Value)>,
 }
 
+/// A write for a driver that speaks commands rather than SQL: one cell set, one row inserted, one
+/// row deleted. The shape mirrors `RowEdit` on purpose — `pk` is a list, not one cell, so a
+/// composite key (a Redis hash's `key` and `field`) or a typed MongoDB `_id` reaches the driver
+/// unencoded, and nothing is matched by its rendered text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RowWrite {
+    Set {
+        schema: Option<String>,
+        table: String,
+        pk: Vec<(String, Value)>,
+        changes: Vec<(String, Value)>,
+        /// The changed cells as the grid read them, one per `changes` entry, for a
+        /// compare-and-swap: a driver that finds the server's value differs refuses the write.
+        old: Vec<(String, Value)>,
+    },
+    Insert {
+        schema: Option<String>,
+        table: String,
+        row: Vec<(String, Value)>,
+    },
+    Delete {
+        schema: Option<String>,
+        table: String,
+        pk: Vec<(String, Value)>,
+    },
+}
+
+impl RowWrite {
+    /// The table this write lands in, as the driver named it.
+    pub fn table(&self) -> &str {
+        match self {
+            RowWrite::Set { table, .. }
+            | RowWrite::Insert { table, .. }
+            | RowWrite::Delete { table, .. } => table,
+        }
+    }
+
+    /// The key a refusal names: the primary-key cells, rendered, joined the way a human reads them.
+    pub fn key_label(&self) -> String {
+        let pk = match self {
+            RowWrite::Set { pk, .. } | RowWrite::Delete { pk, .. } => pk,
+            RowWrite::Insert { row, .. } => row,
+        };
+        pk.iter()
+            .map(|(c, v)| format!("{c}={}", v.display()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// One `UPDATE` for an existing row, keyed by primary key.
 pub fn plan_update(
     schema: Option<&str>,

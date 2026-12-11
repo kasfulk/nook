@@ -144,8 +144,6 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
         "conn.sqlserver",
         "SQL Server connection",
         "TDS driver: server_info probe",
-
-
     ),
     (
         "Connection",
@@ -193,7 +191,8 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
         "Connection",
         "conn.settingsFile",
         "Export and import connection settings",
-        "not implemented; profiles.json is copied by hand. Job profiles already export and import",
+        "one JSON bundle of profiles, credential-named fields dropped and named in the answer; import \
+         skips existing ids unless overwrite is confirmed",
     ),
     (
         "Connection",
@@ -828,6 +827,12 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
         "Table card",
         "columns, keys, what references it",
     ),
+    (
+        "Modeler",
+        "diagram.manualLayout",
+        "Manual layout",
+        "move boxes by hand, saved per connection and schema",
+    ),
     // ---------------------------------------------------------------- Tools and platform
     (
         "Tools",
@@ -958,17 +963,17 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
         "Platform",
         "platform.windows",
         "Windows build",
-        "the CI matrix builds, lints and tests it, and has run green since 2026-10-25; the gap is \
-         that no command reports which platforms this build supports, so the claim has nowhere to \
-         be read from",
+        "built, linted and tested by the CI matrix (`windows-latest`) since 2026-10-25 and shipped \
+         by the release workflow (`x86_64-pc-windows-msvc`); there is no keychain, so a profile \
+         keeps its password",
     ),
     (
         "Platform",
         "platform.linux",
         "Linux build",
-        "the CI matrix builds, lints and tests it and has run green since 2026-10-25, and \
-         profiles.rs has a secret-tool backend; the gap is that no command reports which platforms \
-         this build supports",
+        "built, linted and tested by the CI matrix (`ubuntu-latest`) since 2026-10-25 and shipped \
+         by the release workflow (`x86_64-unknown-linux-gnu`); passwords live in `secret-tool` when \
+         it is installed",
     ),
     (
         "Platform",
@@ -1020,9 +1025,8 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
         "Data",
         "data.typeColors",
         "Customize data type colourings",
-        "not implemented; the grid paints one colour for every type",
+        "one theme colour per data type class: number, date, boolean, json, blob",
     ),
-
     (
         "Query",
         "sql.refactor",
@@ -1033,13 +1037,13 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
         "Query",
         "sql.findBuilder",
         "Find builder",
-        "not implemented; the grid filter takes a WHERE clause by hand",
+        "compiles conditions, ordering and a limit into one SELECT; values are quoted by the filter compiler",
     ),
     (
         "Query",
         "sql.aggregateBuilder",
         "Aggregate builder",
-        "not implemented; report.aggregate and report.pivot are the closest surface",
+        "compiles GROUP BY columns and aggregate functions into one SELECT",
     ),
     (
         "Query",
@@ -1051,7 +1055,7 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
         "Query",
         "sql.pinnedResult",
         "Pin query result",
-        "not implemented; a result lives in its tab until the tab closes",
+        "copies a statement's result into its own read-only tab",
     ),
     (
         "Import/Export",
@@ -1087,9 +1091,8 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
         "Import/Export",
         "tools.exportDbf",
         "Export to DBF",
-        "not implemented; the reader landed, the writer has not",
+        "dBASE III, every field text; a value wider than 254 bytes is refused rather than cut",
     ),
-
     (
         "Monitor",
         "monitor.commandLog",
@@ -1100,7 +1103,8 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
         "Modeler",
         "diagram.exportPdf",
         "Print a diagram to PDF",
-        "not implemented; the export writes SVG only",
+        "one A4 landscape page scaled to fit; labels outside Latin-1 are refused because the \
+         built-in font cannot draw them",
     ),
     (
         "Tools",
@@ -1109,7 +1113,6 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
         "tables without a primary key, foreign-key columns without a leading index, tables \
          without any index",
     ),
-
     (
         "Tools",
         "sql.zen",

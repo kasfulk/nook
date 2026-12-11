@@ -220,7 +220,7 @@ impl Tokens {
                 accent_dim: Color32::from_rgb(0xe2, 0xea, 0xfd),
                 accent_line: Color32::from_rgb(0xb9, 0xcd, 0xf8),
                 accent_text: Color32::WHITE,
-                ok: Color32::from_rgb(0x0f, 0x7a, 0x49),
+                ok: Color32::from_rgb(0x0d, 0x74, 0x44),
                 warn: Color32::from_rgb(0x8a, 0x5a, 0x00),
                 error: Color32::from_rgb(0xb3, 0x2a, 0x2a),
                 info: Color32::from_rgb(0x14, 0x63, 0x7f),
@@ -731,7 +731,30 @@ pub fn band(ui: &mut Ui, tokens: &Tokens, add: impl FnOnce(&mut Ui)) -> egui::Re
 }
 
 /// Filled, high-emphasis button: 28px tall, `--r-ctl`, accent fill.
-pub fn primary_button(ui: &mut Ui, tokens: &Tokens, label: &str, enabled: bool) -> Response {
+pub fn primary_button(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    label: &str,
+    mark: Option<Mark>,
+    enabled: bool,
+) -> Response {
+    if let Some(mark) = mark {
+        let face = ButtonFace {
+            fill: if enabled {
+                tokens.accent
+            } else {
+                tokens.panel_high
+            },
+            border: Color32::TRANSPARENT,
+            ink: if enabled {
+                tokens.accent_text
+            } else {
+                tokens.text_dim
+            },
+            hover: None,
+        };
+        return marked(ui, label, mark, face, tokens.font(T_MD), BUTTON_H, enabled);
+    }
     let text = RichText::new(label).size(T_MD).color(if enabled {
         tokens.accent_text
     } else {
@@ -755,7 +778,34 @@ pub fn primary_button(ui: &mut Ui, tokens: &Tokens, label: &str, enabled: bool) 
 /// The design's `.btn.ba`: a 24px button outlined in `accent_line` with `accent` ink, which fills
 /// with `accent_dim` under the pointer. The quiet half of the pair whose other half is
 /// [`primary_button`], and the one the panes use for "open the thing this panel is describing".
-pub fn accent_button(ui: &mut Ui, tokens: &Tokens, label: &str, enabled: bool) -> Response {
+pub fn accent_button(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    label: &str,
+    mark: Option<Mark>,
+    enabled: bool,
+) -> Response {
+    if let Some(mark) = mark {
+        let face = ButtonFace {
+            fill: Color32::TRANSPARENT,
+            border: if enabled {
+                tokens.accent_line
+            } else {
+                tokens.stroke
+            },
+            ink: if enabled {
+                tokens.accent
+            } else {
+                tokens.text_dim
+            },
+            hover: if enabled {
+                Some(tokens.accent_dim)
+            } else {
+                None
+            },
+        };
+        return marked(ui, label, mark, face, tokens.font(T_SM), CHIP_H, enabled);
+    }
     let text = RichText::new(label).size(T_SM).color(if enabled {
         tokens.accent
     } else {
@@ -785,7 +835,26 @@ pub fn accent_button(ui: &mut Ui, tokens: &Tokens, label: &str, enabled: bool) -
 }
 
 /// Quiet button for toolbars: nothing painted until the pointer is over it.
-pub fn ghost_button(ui: &mut Ui, tokens: &Tokens, label: &str, enabled: bool) -> Response {
+pub fn ghost_button(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    label: &str,
+    mark: Option<Mark>,
+    enabled: bool,
+) -> Response {
+    if let Some(mark) = mark {
+        let face = ButtonFace {
+            fill: Color32::TRANSPARENT,
+            border: Color32::TRANSPARENT,
+            ink: if enabled {
+                tokens.text
+            } else {
+                tokens.text_dim
+            },
+            hover: if enabled { Some(tokens.hover) } else { None },
+        };
+        return marked(ui, label, mark, face, tokens.font(T_MD), BUTTON_H, enabled);
+    }
     // Disabled has to read as "not now", not as "not drawn".
     let text = RichText::new(label).size(T_MD).color(if enabled {
         tokens.text
@@ -1043,9 +1112,20 @@ pub fn dot(ui: &mut Ui, colour: Color32) {
     ui.painter().circle_filled(rect.center(), 3.5, colour);
 }
 
-/// Section heading with an optional subtitle.
-pub fn section(ui: &mut Ui, tokens: &Tokens, title: &str, subtitle: Option<&str>) {
+/// Section heading with an optional leading glyph and an optional subtitle.
+pub fn section(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    glyph: Option<crate::icons::Glyph>,
+    title: &str,
+    subtitle: Option<&str>,
+) {
     ui.horizontal(|ui| {
+        if let Some(glyph) = glyph {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(GLYPH_BOX), Sense::hover());
+            crate::icons::glyph(ui, rect, glyph, tokens.text_dim);
+            ui.add_space(f32::from(S2));
+        }
         ui.label(RichText::new(title).size(T_MD).color(tokens.text));
         if let Some(subtitle) = subtitle {
             ui.label(RichText::new(subtitle).size(T_XS).color(tokens.text_faint));
@@ -1510,6 +1590,86 @@ fn notice_band(
     rect
 }
 
+/// Paints `mark` in a `.btn` starting at `x`, in `ink`; returns the x the label starts at.
+fn paint_mark(ui: &Ui, rect: Rect, x: f32, mark: Mark, ink: Color32) -> f32 {
+    let size = mark.size();
+    let box_rect = Rect::from_min_size(egui::pos2(x, rect.center().y - size.y / 2.0), size);
+    match mark {
+        Mark::Glyph(glyph) => {
+            crate::icons::glyph(ui, box_rect, glyph, ink);
+        }
+        Mark::Play => {
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    box_rect.left_top(),
+                    egui::pos2(box_rect.right(), box_rect.center().y),
+                    box_rect.left_bottom(),
+                ],
+                ink,
+                Stroke::NONE,
+            ));
+        }
+        Mark::Stop => {
+            ui.painter()
+                .rect_filled(box_rect, CornerRadius::same(1), ink);
+        }
+    }
+    box_rect.right() + f32::from(S3)
+}
+
+/// A button with a mark but without egui's own chrome: what the four families paint when the caller
+/// gives them a glyph, so every mark lands in the same leading slot the design's `.btn` defines.
+#[allow(clippy::too_many_arguments)]
+fn marked(
+    ui: &mut Ui,
+    label: &str,
+    mark: Mark,
+    face: ButtonFace,
+    font: egui::FontId,
+    height: f32,
+    enabled: bool,
+) -> Response {
+    let label_width = measured(ui, font.clone(), label);
+    let width =
+        f32::from(S4) + 1.0 + mark.size().x + f32::from(S3) + label_width + f32::from(S4) + 1.0;
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, height),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let radius = CornerRadius::same(R_CTL);
+    let painter = ui.painter();
+    if face.fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, radius, face.fill);
+    }
+    if let Some(hover) = face.hover {
+        if response.hovered() {
+            painter.rect_filled(rect, radius, hover);
+        }
+    }
+    if face.border != Color32::TRANSPARENT {
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, face.border),
+            StrokeKind::Inside,
+        );
+    }
+    let x = paint_mark(ui, rect, rect.left() + f32::from(S4) + 1.0, mark, face.ink);
+    painter.text(
+        egui::pos2(x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        face.ink,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response
+}
+
 /// The design's `.btn`: a 26px control with 8px of padding and 6px between its mark, its label and
 /// whatever the caller appends. `fill` is the sheet's resting fill, because the editor's `.tb` and the
 /// register's `.rbar` state different ones — `panel_high` and `panel_alt`.
@@ -1602,28 +1762,7 @@ pub fn toolbar_button(
     );
     let mut x = rect.left() + f32::from(S4) + 1.0;
     if let Some(mark) = mark {
-        let size = mark.size();
-        let box_rect = Rect::from_min_size(egui::pos2(x, rect.center().y - size.y / 2.0), size);
-        match mark {
-            Mark::Glyph(glyph) => {
-                crate::icons::glyph(ui, box_rect, glyph, face.ink);
-            }
-            Mark::Play => {
-                painter.add(egui::Shape::convex_polygon(
-                    vec![
-                        box_rect.left_top(),
-                        egui::pos2(box_rect.right(), box_rect.center().y),
-                        box_rect.left_bottom(),
-                    ],
-                    face.ink,
-                    Stroke::NONE,
-                ));
-            }
-            Mark::Stop => {
-                painter.rect_filled(box_rect, CornerRadius::same(1), face.ink);
-            }
-        }
-        x += size.x + f32::from(S3);
+        x = paint_mark(ui, rect, x, mark, face.ink);
     }
     painter.text(
         egui::pos2(x, rect.center().y),
@@ -2109,15 +2248,27 @@ pub fn pending_cluster(
     );
     child.spacing_mut().item_spacing.x = f32::from(S4);
     let mut action = None;
-    if primary_button(&mut child, tokens, &apply, true)
-        .on_hover_text("Run the pending statements in one transaction")
-        .clicked()
+    if primary_button(
+        &mut child,
+        tokens,
+        &apply,
+        Some(Mark::Glyph(crate::icons::Glyph::Check)),
+        true,
+    )
+    .on_hover_text("Run the pending statements in one transaction")
+    .clicked()
     {
         action = Some(PendingAction::Apply);
     }
-    if ghost_button(&mut child, tokens, "Revert", true)
-        .on_hover_text("Throw the pending statements away")
-        .clicked()
+    if ghost_button(
+        &mut child,
+        tokens,
+        "Revert",
+        Some(Mark::Glyph(crate::icons::Glyph::RotateCcw)),
+        true,
+    )
+    .on_hover_text("Throw the pending statements away")
+    .clicked()
     {
         action = Some(PendingAction::Revert);
     }
@@ -2669,6 +2820,7 @@ pub fn dialogue_button(
     ui: &mut Ui,
     tokens: &Tokens,
     label: &str,
+    mark: Option<Mark>,
     emphasis: Emphasis,
     enabled: bool,
 ) -> Response {
@@ -2679,7 +2831,8 @@ pub fn dialogue_button(
         true,
     );
     let font = tokens.font(T_MD);
-    let width = measured(ui, font.clone(), label) + 2.0 * f32::from(S5) + 2.0;
+    let extra = mark.map_or(0.0, |mark| mark.size().x + f32::from(S3));
+    let width = measured(ui, font.clone(), label) + 2.0 * f32::from(S5) + 2.0 + extra;
     let radius = CornerRadius::same(R_CTL);
     let (rect, response) = ui.allocate_exact_size(
         Vec2::new(width, BUTTON_H),
@@ -2706,13 +2859,27 @@ pub fn dialogue_button(
             StrokeKind::Inside,
         );
     }
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        font,
-        face.ink,
-    );
+    match mark {
+        Some(mark) => {
+            let x = paint_mark(ui, rect, rect.left() + f32::from(S5), mark, face.ink);
+            painter.text(
+                egui::pos2(x, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                font,
+                face.ink,
+            );
+        }
+        None => {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                font,
+                face.ink,
+            );
+        }
+    }
     if response.has_focus() {
         painter.rect_stroke(
             rect.expand(1.0),
@@ -3111,7 +3278,7 @@ mod tests {
     fn palettes_clear_their_contrast_floors() {
         for tokens in [Tokens::of("dark"), Tokens::of("light")] {
             let theme = if tokens.dark { "dark" } else { "light" };
-            let floors: [(&str, Color32, Color32, f32); 30] = [
+            let floors: [(&str, Color32, Color32, f32); 48] = [
                 ("text on panel", tokens.text, tokens.panel, 4.5),
                 ("text on background", tokens.text, tokens.background, 4.5),
                 ("text on panel_alt", tokens.text, tokens.panel_alt, 4.5),
@@ -3177,6 +3344,57 @@ mod tests {
                     3.0,
                 ),
                 ("hairline on panel", tokens.stroke, tokens.panel, 1.3),
+                // `data.typeColors` may paint any of these inside an unselected grid cell, so each
+                // one has to clear the text floor on every body surface it can land on: `panel_alt`,
+                // `grid_row_alt` and `hover`. A selected cell is painted in body text instead: the
+                // class colours do not clear 4.5:1 on `selection_strong`, so they are not used
+                // there.
+                ("ok on panel_alt", tokens.ok, tokens.panel_alt, 4.5),
+                ("ok on grid_row_alt", tokens.ok, tokens.grid_row_alt, 4.5),
+                ("warn on panel_alt", tokens.warn, tokens.panel_alt, 4.5),
+                (
+                    "warn on grid_row_alt",
+                    tokens.warn,
+                    tokens.grid_row_alt,
+                    4.5,
+                ),
+                ("error on panel_alt", tokens.error, tokens.panel_alt, 4.5),
+                (
+                    "error on grid_row_alt",
+                    tokens.error,
+                    tokens.grid_row_alt,
+                    4.5,
+                ),
+                ("info on panel_alt", tokens.info, tokens.panel_alt, 4.5),
+                (
+                    "info on grid_row_alt",
+                    tokens.info,
+                    tokens.grid_row_alt,
+                    4.5,
+                ),
+                (
+                    "faint on grid_row_alt",
+                    tokens.text_faint,
+                    tokens.grid_row_alt,
+                    4.5,
+                ),
+                (
+                    "accent on grid_row_alt",
+                    tokens.accent,
+                    tokens.grid_row_alt,
+                    4.5,
+                ),
+                // The hovered row repaints its fill under the same cells, so the eight class
+                // colours have to clear the floor there too. The light `ok` token was a step off
+                // (4.41:1 on `hover`), which is why it is darker than the design file's sample.
+                ("text on hover", tokens.text, tokens.hover, 4.5),
+                ("dim on hover", tokens.text_dim, tokens.hover, 4.5),
+                ("faint on hover", tokens.text_faint, tokens.hover, 4.5),
+                ("accent on hover", tokens.accent, tokens.hover, 4.5),
+                ("info on hover", tokens.info, tokens.hover, 4.5),
+                ("ok on hover", tokens.ok, tokens.hover, 4.5),
+                ("warn on hover", tokens.warn, tokens.hover, 4.5),
+                ("error on hover", tokens.error, tokens.hover, 4.5),
             ];
             for (pair, foreground, background, floor) in floors {
                 let ratio = contrast(foreground, background);
@@ -3452,10 +3670,24 @@ mod tests {
             at = ui.cursor().top();
             foot = dialogue_foot(&mut ui, &tokens, DLG_FOOT_H, |ui| {
                 ui.horizontal(|ui| {
-                    let _ = dialogue_button(ui, &tokens, "Cancel", Emphasis::Plain, true);
+                    let _ = dialogue_button(
+                        ui,
+                        &tokens,
+                        "Cancel",
+                        Some(Mark::Glyph(crate::icons::Glyph::Ban)),
+                        Emphasis::Plain,
+                        true,
+                    );
                 });
                 ui.horizontal(|ui| {
-                    let _ = dialogue_button(ui, &tokens, "Save", Emphasis::Primary, true);
+                    let _ = dialogue_button(
+                        ui,
+                        &tokens,
+                        "Save",
+                        Some(Mark::Glyph(crate::icons::Glyph::Save)),
+                        Emphasis::Primary,
+                        true,
+                    );
                 });
             });
             bands[4] = ui.cursor().top() - at;
@@ -3759,7 +3991,7 @@ mod tests {
                 ("Test connection", Emphasis::Ghost, true),
             ] {
                 heights.push(
-                    dialogue_button(&mut ui, &tokens, label, emphasis, enabled)
+                    dialogue_button(&mut ui, &tokens, label, None, emphasis, enabled)
                         .rect
                         .height(),
                 );
@@ -3794,12 +4026,25 @@ mod tests {
         // The focused danger button also wears the design's 2px ring, 1px outside its own box, in
         // `error` — the face a keyboard user reaches by tabbing to Delete.
         let _ = ctx.run_ui(window_frame(), |ui| {
-            let response =
-                dialogue_button(&mut dialog(ui), &tokens, "Delete", Emphasis::Danger, true);
+            let response = dialogue_button(
+                &mut dialog(ui),
+                &tokens,
+                "Delete",
+                Some(Mark::Glyph(crate::icons::Glyph::Trash)),
+                Emphasis::Danger,
+                true,
+            );
             ctx.memory_mut(|memory| memory.request_focus(response.id));
         });
         let focused = shapes(ctx.run_ui(window_frame(), |ui| {
-            let _ = dialogue_button(&mut dialog(ui), &tokens, "Delete", Emphasis::Danger, true);
+            let _ = dialogue_button(
+                &mut dialog(ui),
+                &tokens,
+                "Delete",
+                Some(Mark::Glyph(crate::icons::Glyph::Trash)),
+                Emphasis::Danger,
+                true,
+            );
         }));
         assert!(
             strokes(&focused, tokens.error, 2.0),

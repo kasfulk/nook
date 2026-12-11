@@ -7,6 +7,55 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- The trigger / function / sequence editors have a surface: one modal behind `ui.objectEditor` and
+  the Design toolbar lists what the connection already has from the catalog cache, previews the
+  statement each form would run through the engine's own `ddl` functions, gives each selected object
+  a definition view and a typed-name drop, and refuses dialects that cannot hold the object (SQLite
+  routines and sequences, MySQL sequences, every non-SQL engine) in the dialog instead of a command
+  error after the form is filled in.
+- Redis and MongoDB grids write: a hash field or document cell edits inline with type coercion, a
+  row inserts and deletes through the same pending list as the SQL engines, and `grid.apply` lands
+  each edit as its engine's command (`HSET` through a Lua compare-and-swap, `update`/`insert`/`delete`
+  filtered on `_id` plus the value the grid read). A write that matches nothing is refused with the
+  reload hint rather than counted as applied; these engines have no rollback, so a mid-batch refusal
+  names how many edits already landed. Opening a hash table or collection created since the connect
+  now refreshes the catalog on a bind miss. Both drivers also work as transfer sources and
+  `backup.dump` writes a replayable command script where it used to refuse for want of a dialect.
+- Every button that leads somewhere now carries the design's leading glyph: the four button families
+  (`primary_button`, `accent_button`, `ghost_button`, `dialogue_button`) take an optional mark and
+  paint it in the same leading slot, so a Save reads as a floppy, Cancel as a struck-through circle
+  and Test connection as a plug; `section` headings take a leading glyph too. The object tree's
+  `T`/`V` monogram badges became the table and view glyphs. Symbol-only labels (`+`, `×`, `…`)
+  keep their letter, and the SQL editor's toolbar stays text-only because its rows must fit the
+  pane at 776px. Footer button rows in dialogs got their 8px gap back, and a mark's label now sits
+  with equal padding on both sides.
+- Four catalog gaps closed, 198 → 203 of 226 (89.8%): `conn.settingsFile` exports every connection
+  to one JSON bundle with credential-named fields dropped and named in the answer, and imports one —
+  skipping existing ids unless `overwrite` is confirmed, and validating the whole file before the
+  first write. `tools.exportDbf` writes dBASE III beside the existing reader: every field is text, a
+  value wider than 254 bytes is refused rather than cut, and field names are normalised to unique
+  ten-byte ASCII. `platform.windows` and `platform.linux` report the build each CI runner and
+  release target prove, from a static table. `diagram.exportPdf` prints the saved diagram on one A4
+  landscape page through `printpdf`, shrinks a label that would overflow its box, and refuses a
+  label outside Latin-1 instead of drawing it garbled; the Modeler gains an `Export PDF` button.
+- Data type colours: `data.typeColors` reads, sets and resets one theme colour per data type
+  class (`number`, `date`, `boolean`, `json`, `blob`), stored in `profiles.json` and read back on
+  the next start. The grid paints each cell its class's colour — the declared type decides first,
+  the value for a computed column — and a Preferences card edits the five classes. A grid keeps
+  body text and `info` blobs until a colour is picked, and a selected cell stays body text so it
+  clears the 4.5:1 floor on the selection fills. Every class colour now also clears that floor on
+  the hover fill, which took a one-step darker light `ok`.
+- The import wizard's Mapping section picks each file column's target from the table's own
+  columns, and `tools.importWizard` takes the same `columnMapping`, so the dry run validates an
+  edited mapping; a target picked after it disables Import until the dry run runs again. Renaming
+  one column no longer drops the others — the wizard sends every kept column. `ui.importWizard`
+  opens and runs the wizard over the control channel.
+- Query builders and pinned results: `sql.findBuilder` compiles conditions, ordering and a row
+  limit into one SELECT and `sql.aggregateBuilder` compiles GROUP BY columns and aggregates;
+  both have a band on the query tab that inserts the compiled SQL into that tab's editor.
+  `sql.pinnedResult` copies a statement's result into its own read-only tab, which a later run,
+  closing the source tab, or a restart cannot discard (the tab snapshot carries the rows).
+  Parity is now 197/226 (87.2%) across 242 commands.
 - SQL Server driver (tiberius over TDS) with a `Dialect::SqlServer` layer: T-SQL
   DDL, `GO` batch splitting, prepared parameters, `SHOWPLAN_ALL` explain plans,
   `.sql` backup/restore, and `IDENTITY_INSERT` wrappers on dump and transfer.
@@ -15,8 +64,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (RESP command lines on Redis, JSON run-command documents on MongoDB), with
   read-verb allowlists on read-only profiles. Every SQL-shaped surface refuses
   with a named `Error::Unsupported` instead of building wrong statements.
+- `diagram.manualLayout` saves hand-dragged ER box positions per connection and
+  schema; the diagram tab and the SVG export both read them back, and
+  `diagram.modelFile` round-trips them. `diagram.erDiagram` and
+  `diagram.exportSvg` now honour the saved layout instead of redrawing the
+  deterministic one.
 - `conn.sqlserver`, `conn.redis` and `conn.mongodb` commands; parity is now
-  193/225 (85.8%) across 239 commands.
+  194/226 (85.8%) across 239 commands.
 - Live batteries: env-gated `sqlserver_live`, `redis_live` and `mongo_live`
   suites plus `scripts/live-redis.sh` and `scripts/live-mongo.sh`; a new
   `live-engines` CI job runs them against containerised servers.

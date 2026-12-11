@@ -353,22 +353,6 @@ fn filter(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     Ok(grid_summary(session, index))
 }
 
-/// The conditions a request carries, parsed by the one compiler. A request with no `filters` key
-/// is an empty list — clearing — while a `filters` that is not a list is refused rather than
-/// silently read as empty, which would drop a filter the caller meant to set.
-fn filters_arg(p: &Params) -> Result<Vec<crate::filter::Filter>> {
-    match p.raw().get("filters") {
-        None => Ok(Vec::new()),
-        Some(serde_json::Value::Array(items)) => {
-            items.iter().map(crate::filter::Filter::from_json).collect()
-        }
-        Some(other) => Err(Error::config(format!(
-            "parameter \"filters\" must be a list, got {}",
-            crate::json_kind(other)
-        ))),
-    }
-}
-
 /// Refuse a condition whose column the page does not have. SQLite reads a double-quoted unknown
 /// name as a string literal, so without this a typo'd chip compiles to `WHERE "ctiy" = 'London'`,
 /// which is `'ctiy' = 'London'` — a filter that silently matches nothing instead of reporting a
@@ -418,7 +402,7 @@ fn dialect_of(session: &Session, index: usize) -> nook_core::Dialect {
 fn filters(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let index = active_grid_tab(session)?;
     refuse_on_statement_rows(session, index, "a filter")?;
-    let parsed = filters_arg(p)?;
+    let parsed = crate::cmd::filters_arg(p)?;
     check_filter_columns(session, index, &parsed)?;
     let where_clause = crate::filter::compile(&parsed, dialect_of(session, index))?;
     {
@@ -441,7 +425,7 @@ fn filters(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
 
 fn filter_preview(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let index = active_grid_tab(session)?;
-    let parsed = filters_arg(p)?;
+    let parsed = crate::cmd::filters_arg(p)?;
     check_filter_columns(session, index, &parsed)?;
     let dialect = dialect_of(session, index);
     let where_clause = crate::filter::compile(&parsed, dialect)?;
@@ -573,15 +557,45 @@ fn plan_one(
             key: None,
         },
     )?;
+    let before = before_cells(session, tab_index, kind, row, column.as_deref());
     Ok(crate::PendingEdit {
         kind,
         row,
+        before,
         column: column.unwrap_or_default(),
         value: value.unwrap_or(Value::Null),
         insert: insert_values,
         key,
         sql,
     })
+}
+
+/// The cell values a `SetCell` edit replaces, read from the page as it stands. Empty for an insert
+/// or a delete: neither changes a value in place.
+fn before_cells(
+    session: &Session,
+    tab_index: usize,
+    kind: EditKind,
+    row: usize,
+    column: Option<&str>,
+) -> Vec<Value> {
+    if kind != EditKind::SetCell {
+        return Vec::new();
+    }
+    let (Some(tab), Some(column)) = (session.tabs.get(tab_index), column) else {
+        return Vec::new();
+    };
+    let Some(index) = tab.grid.result.columns.iter().position(|c| c == column) else {
+        return Vec::new();
+    };
+    tab.grid
+        .result
+        .rows
+        .get(row)
+        .and_then(|cells| cells.get(index))
+        .cloned()
+        .into_iter()
+        .collect()
 }
 
 fn record_edit(
@@ -634,6 +648,78 @@ fn row_edit_for(
     tab_index: usize,
     request: &EditRequest<'_>,
 ) -> Result<(RowEdit, nook_core::Dialect, Vec<Value>)> {
+    let dialect = session.tabs[tab_index]
+        .payload
+        .get("dialect")
+        .and_then(|v| v.as_str())
+        .and_then(super::parse_dialect)
+        .unwrap_or(nook_core::Dialect::Sqlite);
+    let table_ref = table_ref_of(session, tab_index)?;
+    let (pk, changes, key_values) = edit_cells(session, tab_index, request)?;
+    let edit = RowEdit {
+        kind: request.kind,
+        row_index: request.row,
+        schema: table_ref.schema,
+        table: table_ref.table,
+        pk,
+        changes,
+    };
+    Ok((edit, dialect, key_values))
+}
+
+/// The native write one request means: the command engines' twin of `RowEdit`, built from the same
+/// key and cells, so neither engine can disagree about which record an edit names.
+fn row_write_for(
+    session: &Session,
+    tab_index: usize,
+    request: &EditRequest<'_>,
+    before: &[Value],
+) -> Result<(nook_model::RowWrite, Vec<Value>)> {
+    let table_ref = table_ref_of(session, tab_index)?;
+    let (pk, changes, key_values) = edit_cells(session, tab_index, request)?;
+    let write = match request.kind {
+        EditKind::InsertRow => nook_model::RowWrite::Insert {
+            schema: table_ref.schema,
+            table: table_ref.table,
+            row: changes,
+        },
+        EditKind::DeleteRow => nook_model::RowWrite::Delete {
+            schema: table_ref.schema,
+            table: table_ref.table,
+            pk,
+        },
+        EditKind::SetCell => {
+            // The old cells come from the page the edit was staged on, never from the server: a
+            // compare-and-swap against a value re-read now would pass while the user's row moved.
+            let old = changes
+                .iter()
+                .enumerate()
+                .map(|(i, (column, _))| {
+                    (
+                        column.clone(),
+                        before.get(i).cloned().unwrap_or(Value::Null),
+                    )
+                })
+                .collect();
+            nook_model::RowWrite::Set {
+                schema: table_ref.schema,
+                table: table_ref.table,
+                pk,
+                changes,
+                old,
+            }
+        }
+    };
+    Ok((write, key_values))
+}
+
+/// The key, the changed cells and the key values one request means, against the table and page as
+/// they are now.
+/// What a planned edit computes: the key values of the record it addresses, the column/value pairs
+/// it writes, and the values it replaces (empty for an insert or a delete).
+type Plan = (Vec<(String, Value)>, Vec<(String, Value)>, Vec<Value>);
+
+fn edit_cells(session: &Session, tab_index: usize, request: &EditRequest<'_>) -> Result<Plan> {
     let EditRequest {
         kind,
         row,
@@ -642,21 +728,10 @@ fn row_edit_for(
         insert: insert_values,
         key,
     } = *request;
-    let dialect = session.tabs[tab_index]
-        .payload
-        .get("dialect")
-        .and_then(|v| v.as_str())
-        .and_then(super::parse_dialect)
-        .unwrap_or(nook_core::Dialect::Sqlite);
     let tab = session
         .tabs
         .get(tab_index)
         .ok_or_else(|| Error::internal("tab is gone"))?;
-    let table_ref = tab
-        .grid
-        .table
-        .clone()
-        .ok_or_else(|| Error::config("this data tab is not bound to a table"))?;
     // The values the edit captured win over the row index, which the page may have moved under: the
     // edit belongs to the record it was made on. Their *names* come from the table as it is now, so a
     // key column renamed since the edit was made still resolves.
@@ -688,19 +763,16 @@ fn row_edit_for(
         )],
         EditKind::DeleteRow => Vec::new(),
     };
-    let edit = RowEdit {
-        kind,
-        row_index: row,
-        schema: table_ref.schema.clone(),
-        table: table_ref.table.clone(),
-        pk: pk.clone(),
-        changes,
-    };
-    Ok((
-        edit,
-        dialect,
-        pk.into_iter().map(|(_, value)| value).collect(),
-    ))
+    let key_values = pk.iter().map(|(_, value)| value.clone()).collect();
+    Ok((pk, changes, key_values))
+}
+
+fn table_ref_of(session: &Session, tab_index: usize) -> Result<TableRef> {
+    session
+        .tabs
+        .get(tab_index)
+        .and_then(|tab| tab.grid.table.clone())
+        .ok_or_else(|| Error::config("this data tab is not bound to a table"))
 }
 
 fn plan_edit(
@@ -708,6 +780,22 @@ fn plan_edit(
     tab_index: usize,
     request: &EditRequest<'_>,
 ) -> Result<(String, Vec<Value>)> {
+    if crate::cmd::grid_is_native(session, tab_index) {
+        // The pending list shows the command that will run, not a statement invented for an engine
+        // that has none.
+        let (write, key) = row_write_for(session, tab_index, request, &[])?;
+        let conn = session.tabs[tab_index]
+            .conn
+            .ok_or_else(|| Error::config("this tab has no connection"))?;
+        let preview = session
+            .conns
+            .get(conn)
+            .and_then(|c| c.driver.as_ref())
+            .map(|driver| driver.preview_rows(std::slice::from_ref(&write)))
+            .and_then(|lines| lines.into_iter().next())
+            .unwrap_or_default();
+        return Ok((preview, key));
+    }
     let (edit, dialect, key) = row_edit_for(session, tab_index, request)?;
     let sql = plan_edits(std::slice::from_ref(&edit), dialect)?
         .first()
@@ -1158,6 +1246,9 @@ fn apply(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
         .conn
         .ok_or_else(|| Error::config("this tab has no connection"))?;
     super::require_safe_mode(session, p, conn_index)?;
+    if crate::cmd::grid_is_native(session, index) {
+        return apply_native(session, index);
+    }
     // Plan every pending edit again, against the table as it is now. A statement planned before the
     // table changed cannot be trusted: the columns it names may be gone, and a stale `WHERE` matches
     // no row while reporting the edit applied — the SQL that runs here is the SQL the grid shows
@@ -1243,6 +1334,96 @@ fn apply(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     load_grid(session, index)?;
     session.log(Level::Success, format!("{applied} changes applied"));
     Ok(json!({ "applied": applied, "grid": grid_summary(session, index) }))
+}
+
+/// Apply a pending list to an engine that writes with commands: one command per edit, through
+/// `apply_rows`.
+///
+/// There is no transaction to roll back. A compare-and-swap per row is what makes the write honest,
+/// and `MULTI`/`EXEC` cannot carry the per-row read it compares against, so a refusal stops the run
+/// and the rows already written stay written — the log says so rather than implying a rollback.
+fn apply_native(session: &mut Session, index: usize) -> Result<serde_json::Value> {
+    sync_grid_table(session, index)?;
+    let pending = session.tabs[index].grid.pending.clone();
+    if pending.is_empty() {
+        return Ok(json!({ "applied": 0, "message": "nothing to apply" }));
+    }
+    let mut writes = Vec::with_capacity(pending.len());
+    for edit in &pending {
+        let column = (!edit.column.is_empty()).then_some(edit.column.as_str());
+        let request = EditRequest {
+            kind: edit.kind,
+            row: edit.row,
+            column,
+            value: Some(&edit.value),
+            insert: &edit.insert,
+            key: Some(&edit.key),
+        };
+        let (write, _) = row_write_for(session, index, &request, &edit.before)?;
+        writes.push(write);
+    }
+    let conn = session.tabs[index]
+        .conn
+        .ok_or_else(|| Error::config("this tab has no connection"))?;
+    // Show the command each pending row will run, in place of a statement it never had.
+    let previews = session
+        .conns
+        .get(conn)
+        .and_then(|c| c.driver.as_ref())
+        .map(|driver| driver.preview_rows(&writes))
+        .unwrap_or_default();
+    if let Some(tab) = session.tabs.get_mut(index) {
+        for (slot, text) in tab.grid.pending.iter_mut().zip(previews) {
+            slot.sql = text;
+        }
+    }
+    let counts = session.driver_for(conn)?.apply_rows(&writes)?;
+    let applied = counts.len();
+    // A `Set` or a `Delete` addresses exactly one record, so a driver that reports none changed
+    // nothing — the fields or document moved under the page. Saying "applied" would be a lie the
+    // data disagrees with, and the earlier edits of this batch have already landed: there is no
+    // transaction to roll back, so the message says exactly that.
+    let landed = counts.iter().filter(|count| **count > 0).count();
+    for (position, (edit, count)) in pending.iter().zip(&counts).enumerate() {
+        let one_row = matches!(edit.kind, EditKind::SetCell | EditKind::DeleteRow);
+        if !one_row || *count > 0 {
+            continue;
+        }
+        session.log(
+            Level::Error,
+            format!(
+                "edit {} of {} failed; no rollback is available",
+                position + 1,
+                pending.len()
+            ),
+        );
+        return Err(Error::config(format!(
+            "the edit changed no row, so nothing was applied: {}\n\
+             The row or the table may have moved under this tab — reload it and edit again.\n\
+             {} of the {} edit(s) in this batch landed: this engine has no rollback.",
+            edit.sql,
+            landed,
+            pending.len(),
+        )));
+    }
+    if let Some(tab) = session.tabs.get_mut(index) {
+        tab.grid.pending.clear();
+        // The rows the grid counted have moved; the count described the page before them.
+        tab.grid.total_rows = None;
+    }
+    load_grid(session, index)?;
+    if applied > 1 {
+        session.log(
+            Level::Warn,
+            format!("{applied} changes applied without a transaction; no rollback is available"),
+        );
+    }
+    session.log(Level::Success, format!("{applied} changes applied"));
+    Ok(json!({
+        "applied": applied,
+        "transactional": false,
+        "grid": grid_summary(session, index)
+    }))
 }
 
 /// Make one statement's result editable, honestly: the source table must be exactly one table, it

@@ -385,6 +385,14 @@ pub fn show(
             session.log(nook_engine::Level::Error, format!("grid.editCell: {e}"));
         }
     }
+    if actions.pin {
+        if let Err(e) = session.run(
+            "sql.pinnedResult",
+            serde_json::json!({ "statement": register.active }),
+        ) {
+            session.log(nook_engine::Level::Error, format!("sql.pinnedResult: {e}"));
+        }
+    }
     if actions.rerun {
         let text = session.tabs[tab_index].sql.text.clone();
         let mut params = serde_json::json!({ "sql": text.clone() });
@@ -412,6 +420,8 @@ struct Actions {
     rerun: bool,
     /// Make the active statement's result editable (`grid.editQueryResult`).
     make_editable: bool,
+    /// Copy this statement's result into a read-only tab.
+    pin: bool,
     /// Stage one cell edit on an editable result: (row, column name, new text).
     edit: Option<(usize, String, String)>,
 }
@@ -852,22 +862,36 @@ fn status_bar(
                     |_| {},
                 )
                 .on_hover_text(nook_engine::cmd::grid::no_grid_reason());
-                let copyable = run.result.is_some();
-                if design::toolbar_button(
-                    ui,
-                    tokens,
-                    register.view.copy_label(),
-                    Some(Mark::Glyph(Glyph::Copy)),
-                    tokens.panel_alt,
-                    Emphasis::Plain,
-                    copyable,
-                    |_| {},
-                )
-                .on_hover_text("Copy this view as text")
-                .clicked()
-                {
-                    actions.copy = Some(register.clipboard(sql));
-                }
+            let copyable = run.result.is_some();
+            if design::toolbar_button(
+                ui,
+                tokens,
+                "Pin", Some(Mark::Glyph(Glyph::Pin)) ,
+                tokens.panel_alt,
+                Emphasis::Plain,
+                copyable,
+                |_| {},
+            )
+            .on_hover_text("Keep this result in its own read-only tab, whatever happens to this run")
+            .clicked()
+            {
+                actions.pin = true;
+            }
+            if design::toolbar_button(
+                ui,
+                tokens,
+                register.view.copy_label(),
+                Some(Mark::Glyph(Glyph::Copy)),
+                tokens.panel_alt,
+                Emphasis::Plain,
+                copyable,
+                |_| {},
+            )
+            .on_hover_text("Copy this view as text")
+            .clicked()
+            {
+                actions.copy = Some(register.clipboard(sql));
+            }
                 let offered = View::offered(sql.plan.is_some());
                 let labels: Vec<(&str, bool)> = offered
                     .iter()
@@ -905,15 +929,27 @@ fn error_band(
     let mut retry = false;
     let rect = design::register_error_band(ui, tokens, tag, message, &run.statement, |ui| {
         ui.spacing_mut().item_spacing.x = f32::from(design::S4);
-        if design::ghost_button(ui, tokens, "Copy error", true)
-            .on_hover_text("Copy the driver's message and the statement")
-            .clicked()
+        if design::ghost_button(
+            ui,
+            tokens,
+            "Copy error",
+            Some(Mark::Glyph(Glyph::Copy)),
+            true,
+        )
+        .on_hover_text("Copy the driver's message and the statement")
+        .clicked()
         {
             actions.copy = Some(error_text(error, &run.statement));
         }
-        if design::ghost_button(ui, tokens, "Retry", true)
-            .on_hover_text("Run the script again")
-            .clicked()
+        if design::ghost_button(
+            ui,
+            tokens,
+            "Retry",
+            Some(Mark::Glyph(Glyph::RotateCcw)),
+            true,
+        )
+        .on_hover_text("Run the script again")
+        .clicked()
         {
             retry = true;
         }
@@ -1122,15 +1158,27 @@ fn empty_block(
     child.add_space(f32::from(design::S2));
     child.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = f32::from(design::S3);
-        if design::ghost_button(ui, tokens, "Copy query", true)
-            .on_hover_text("Copy the statement to the clipboard")
-            .clicked()
+        if design::ghost_button(
+            ui,
+            tokens,
+            "Copy query",
+            Some(Mark::Glyph(Glyph::Copy)),
+            true,
+        )
+        .on_hover_text("Copy the statement to the clipboard")
+        .clicked()
         {
             actions.copy = Some(run.statement.clone());
         }
-        if design::ghost_button(ui, tokens, "Re-run", true)
-            .on_hover_text("Run the script again")
-            .clicked()
+        if design::ghost_button(
+            ui,
+            tokens,
+            "Re-run",
+            Some(Mark::Glyph(Glyph::RotateCcw)),
+            true,
+        )
+        .on_hover_text("Run the script again")
+        .clicked()
         {
             actions.rerun = true;
         }
@@ -2645,6 +2693,52 @@ mod tests {
             "the click still selects the cell"
         );
         assert_eq!(table.editing, None, "a result set is not editable");
+    }
+
+    /// The Pin button sits on the status bar of a result and asks for a copy of it; the engine's
+    /// `sql.pinnedResult` is what makes the tab.
+    #[test]
+    fn the_pin_button_asks_for_the_active_statements_result() {
+        let ctx = egui::Context::default();
+        let sql = state(vec![
+            ok("select id, name from main.customers", 6, 12.0),
+            ok("select id from main.customers", 6, 3.0),
+        ]);
+        let mut register = Register::from(&sql, None);
+        register.active = 1;
+        let mut table = TableState::default();
+        let mut actions = Actions::default();
+        let (_, painted) = run_frame(
+            &ctx,
+            pane(),
+            Vec::new(),
+            &mut register,
+            &sql,
+            nook_engine::Density::Compact,
+            &mut table,
+            &mut actions,
+        );
+        let pin = rect_of(&painted, "Pin").center();
+        let mut events = vec![egui::Event::PointerMoved(pin)];
+        for pressed in [true, false] {
+            events.push(egui::Event::PointerButton {
+                pos: pin,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::default(),
+            });
+        }
+        let _ = run_frame(
+            &ctx,
+            pane(),
+            events,
+            &mut register,
+            &sql,
+            nook_engine::Density::Compact,
+            &mut table,
+            &mut actions,
+        );
+        assert!(actions.pin, "the button asked for a pinned result");
     }
 
     /// An editable result behaves like a data tab: the double-click opens the inline editor on the

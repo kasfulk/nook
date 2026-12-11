@@ -50,14 +50,15 @@ echo "== monitor and users =="
 $CLI monitor "$URI" --status | head -15
 $CLI users "$URI" | head -8
 
-echo "== dump refusal =="
-if ($CLI dump "$URI" --out "$TMPDIR/dump.sql" 2>&1 || true) | grep -qi "not implemented\|does not speak SQL\|no driver\|unsupported"; then
-  echo "dump refused as expected"
-else
-  echo "expected the dump refusal message" >&2
+echo "== dump =="
+$CLI sql "$URI" "HSET nook:live:hash f v" >/dev/null
+$CLI dump "$URI" --out "$TMPDIR/dump.redis"
+grep -q "HSET nook:live:hash" "$TMPDIR/dump.redis" || {
+  echo "expected a RESP dump naming the hash" >&2
   exit 1
-fi
+}
+echo "dump writes RESP commands"
 
 echo "== cleanup keys =="
-$CLI sql "$URI" "DEL nook:live" | head -3
+$CLI sql "$URI" "DEL nook:live nook:live:hash" | head -3
 echo "done"

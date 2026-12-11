@@ -28,6 +28,11 @@ const ID: &[(&str, &str)] = &[
     ("Theme", "Tema"),
     ("Density", "Kerapatan"),
     ("Page size", "Ukuran halaman"),
+    ("Data type colours", "Warna tipe data"),
+    ("Number", "Angka"),
+    ("Date and time", "Tanggal dan waktu"),
+    ("Boolean", "Boolean"),
+    ("Binary", "Biner"),
     // Dialogs
     ("Cancel", "Batal"),
     ("Save", "Simpan"),

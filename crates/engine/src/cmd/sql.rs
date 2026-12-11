@@ -4,9 +4,10 @@ use nook_core::{Error, Result, Value};
 use nook_model::ResultSet;
 use serde_json::json;
 
+use crate::builder::{self, Agg, Order};
 use crate::cmd::{run_prepared_sql, run_sql, sql_from_params_or_editor};
 use crate::sqltext::{self, Completion};
-use crate::{CommandSpec, Level, Params, Session, StatementRun, TabKind};
+use crate::{CommandSpec, Level, Params, Pinned, Session, StatementRun, TabKind, TableRef};
 
 pub fn commands() -> Vec<CommandSpec> {
     vec![
@@ -105,10 +106,218 @@ pub fn commands() -> Vec<CommandSpec> {
         CommandSpec::new("sql.cancel", "Cancel a background run", "Query", cancel_job)
             .params(r#"{"job":3}"#)
             .help("Asks the server to cancel the job's own backend where the engine allows it, and always sets the flag the worker checks between pages."),
+        CommandSpec::new("sql.findBuilder", "Find builder", "Query", find_builder)
+            .params(r#"{"table":"orders","filters":[{"column":"status","op":"=","value":"live"}],"order":["-id"],"limit":200}"#)
+            .help("Compiles conditions, ordering and a row limit into one SELECT. Values go through the filter compiler, so a value is data, never SQL."),
+        CommandSpec::new("sql.aggregateBuilder", "Aggregate builder", "Query", aggregate_builder)
+            .params(r#"{"table":"orders","group":["status"],"aggs":[{"func":"sum","column":"total","alias":"total"}],"limit":50}"#)
+            .help("Compiles GROUP BY columns and aggregate functions into one SELECT."),
+        CommandSpec::new("sql.pinnedResult", "Pin query result", "Query", pin_result)
+            .params(r#"{"statement":0}"#)
+            .help("Copies a statement's result into its own read-only tab, so a later run or closing the query tab cannot discard it."),
         CommandSpec::new("sql.stop", "Stop", "Query", stop).params(r#"{"job":3}"#)
             .shortcut("cmd+.")
             .help("Cancels the background run this tab is waiting on. A statement that is not running in the background cannot be stopped."),
     ]
+}
+
+fn builder_table(
+    session: &Session,
+    p: &Params,
+    what: &str,
+) -> Result<(usize, nook_core::Dialect, nook_model::Table)> {
+    let index = session.resolve_conn(p)?;
+    let dialect = crate::cmd::require_session_dialect(session, index, what)?;
+    let reference = TableRef::parse(&p.str_arg("table")?);
+    let table = session.table_of(index, reference.schema.as_deref(), &reference.table)?;
+    Ok((index, dialect, table))
+}
+
+fn check_builder_column(table: &nook_model::Table, column: &str) -> Result<()> {
+    if table.column(column).is_some() {
+        Ok(())
+    } else {
+        Err(Error::not_found(format!(
+            "{} has no column '{}'",
+            table.name, column
+        )))
+    }
+}
+
+fn order_arg(table: &nook_model::Table, p: &Params) -> Result<Vec<Order>> {
+    match p.get("order") {
+        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                if let Some(spec) = item.as_str() {
+                    let (desc, column) = match spec.trim().strip_prefix('-') {
+                        Some(rest) => (true, rest.trim()),
+                        None => (false, spec.trim()),
+                    };
+                    check_builder_column(table, column)?;
+                    return Ok(Order {
+                        column: column.to_string(),
+                        desc,
+                    });
+                }
+                let object = item.as_object().ok_or_else(|| {
+                    Error::config(
+                        "parameter \"order\" must be a list of {column, desc} or \"-col,col\"",
+                    )
+                })?;
+                let column = object
+                    .get("column")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| Error::config("each order needs a \"column\""))?;
+                check_builder_column(table, column)?;
+                let desc = object
+                    .get("desc")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                Ok(Order {
+                    column: column.to_string(),
+                    desc,
+                })
+            })
+            .collect(),
+        Some(serde_json::Value::String(spec)) => spec
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|name| {
+                let (desc, column) = match name.strip_prefix('-') {
+                    Some(rest) => (true, rest),
+                    None => (false, name),
+                };
+                check_builder_column(table, column)?;
+                Ok(Order {
+                    column: column.to_string(),
+                    desc,
+                })
+            })
+            .collect(),
+        Some(_) => Err(Error::config(
+            "parameter \"order\" must be a list of {column, desc} or \"-col,col\"",
+        )),
+    }
+}
+
+fn find_builder(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
+    let (_, dialect, table) = builder_table(session, p, "the find builder")?;
+    let filters = crate::cmd::filters_arg(p)?;
+    for filter in &filters {
+        check_builder_column(&table, &filter.column)?;
+    }
+    let order = order_arg(&table, p)?;
+    let limit = p.int_opt("limit", session.settings.max_rows as i64);
+    let sql = builder::find_sql(&table, &filters, &order, limit.max(0) as usize, dialect)?;
+    Ok(json!({
+        "sql": sql,
+        "table": table.key(),
+        "conditions": filters.len(),
+    }))
+}
+
+fn aggs_arg(table: &nook_model::Table, p: &Params) -> Result<Vec<Agg>> {
+    let Some(items) = p.get("aggs") else {
+        return Err(Error::config("pass at least one aggregate in \"aggs\""));
+    };
+    let serde_json::Value::Array(items) = items else {
+        return Err(Error::config("parameter \"aggs\" must be a list"));
+    };
+    if items.is_empty() {
+        return Err(Error::config("pass at least one aggregate in \"aggs\""));
+    }
+    items
+        .iter()
+        .map(|item| {
+            let object = item
+                .as_object()
+                .ok_or_else(|| Error::config("each aggregate must be an object with a \"func\""))?;
+            let func = object
+                .get("func")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| Error::config("each aggregate needs a \"func\""))?;
+            let column = object
+                .get("column")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            if let Some(c) = &column {
+                check_builder_column(table, c)?;
+            }
+            let alias = object
+                .get("alias")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| match &column {
+                    None => "count_all".to_string(),
+                    Some(c) => format!("{}_{}", func, c.replace(' ', "_")),
+                });
+            Ok(Agg {
+                func: func.to_string(),
+                column,
+                alias,
+            })
+        })
+        .collect()
+}
+
+fn aggregate_builder(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
+    let (_, dialect, table) = builder_table(session, p, "the aggregate builder")?;
+    let group = p.list("group");
+    for column in &group {
+        check_builder_column(&table, column)?;
+    }
+    let aggs = aggs_arg(&table, p)?;
+    let limit = p.int_opt("limit", session.settings.max_rows as i64);
+    let sql = builder::aggregate_sql(&table, &group, &aggs, limit.max(0) as usize, dialect)?;
+    Ok(json!({"sql": sql, "columns": group.len() + aggs.len()}))
+}
+
+fn pin_result(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
+    let index = match p.int_opt("index", -1) {
+        n if n >= 0 => n as usize,
+        _ => session
+            .active_tab
+            .ok_or_else(|| Error::config("no tab is open"))?,
+    };
+    let tab = session
+        .tabs
+        .get(index)
+        .ok_or_else(|| Error::not_found(format!("no tab at {index}")))?;
+    if tab.kind != TabKind::Query || tab.sql.results.is_empty() {
+        return Err(Error::config("nothing to pin: the tab has no result"));
+    }
+    let runs = &tab.sql.results;
+    let statement = match p.int_opt("statement", -1) {
+        n if n >= 0 => n as usize,
+        _ => runs
+            .iter()
+            .rposition(|run| run.result.is_some())
+            .ok_or_else(|| Error::config("nothing to pin: the tab has no result"))?,
+    };
+    let run = runs.get(statement).ok_or_else(|| {
+        Error::not_found(format!(
+            "no result {statement}: the run holds {}",
+            runs.len()
+        ))
+    })?;
+    let result = run
+        .result
+        .clone()
+        .ok_or_else(|| Error::config(format!("statement {statement} produced no rows to pin")))?;
+    let rows = result.row_count();
+    let title = format!("{} · pinned", tab.title);
+    let conn = tab.conn;
+    let statement_text = run.statement.clone();
+    let target = session.add_tab(TabKind::Pinned, title, conn);
+    session.tabs[target].pinned = Some(Pinned {
+        statement: statement_text,
+        result,
+        at: crate::jobs::now(),
+    });
+    Ok(json!({"tab": target, "rows": rows, "statement": statement}))
 }
 
 /// Toggle safe mode, and — when the caller is enabling it and asks to confirm — hand back the token
@@ -532,6 +741,7 @@ fn format_sql(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let case = session.settings.keyword_case;
     let formatted = sqltext::format(&sql, case, 2);
     if p.bool_opt("replace", true) {
+        crate::cmd::ensure_writable(session)?;
         if let Ok(tab) = session.active_tab_mut() {
             tab.sql.text = formatted.clone();
         }
@@ -855,6 +1065,7 @@ fn find_replace(session: &mut Session, p: &Params) -> Result<serde_json::Value> 
     let all = p.bool_opt("all", false);
     let case = p.bool_opt("case", false);
     let word = p.bool_opt("word", false);
+    crate::cmd::ensure_writable(session)?;
     let tab = session.active_tab_mut()?;
     let text = tab.sql.text.clone();
     // `at: [start, end]` replaces the one hit the find bar has selected. Without it, `all: false`
@@ -930,6 +1141,7 @@ fn history(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     // `reuse: n` copies the nth entry (0 = most recent) back into the active tab. The thing every
     // history panel is for, and today requires retyping.
     if let Some(index) = p.get("reuse").and_then(|v| v.as_u64()) {
+        crate::cmd::ensure_writable(session)?;
         let entry = session
             .history
             .iter()
@@ -1995,5 +2207,44 @@ mod tests {
                 "{command} left the catalog on the old shape"
             );
         }
+    }
+
+    /// A query tab with one run pinned, and the pinned copy left active: the state the guard on
+    /// editor-writing commands exists for.
+    fn pinned_session() -> (std::sync::MutexGuard<'static, ()>, Session) {
+        let (guard, mut session, tab) = live_session();
+        session
+            .run("sql.run", json!({"tab": tab, "sql": "select 1 as n"}))
+            .expect("the run fills the tab");
+        let pinned = session
+            .run("sql.pinnedResult", json!({"statement": 0}))
+            .expect("the result pins")["tab"]
+            .as_u64()
+            .unwrap_or(0) as usize;
+        session
+            .run("tab.select", json!({"index": pinned}))
+            .expect("the pinned tab is active");
+        (guard, session)
+    }
+
+    #[test]
+    fn editor_writing_commands_refuse_a_pinned_tab() {
+        let (_guard, mut session) = pinned_session();
+        for (command, params) in [
+            ("sql.format", json!({"sql": "select 1"})),
+            (
+                "sql.findReplace",
+                json!({"find": "select", "replace": "SELECT"}),
+            ),
+            ("sql.history", json!({"reuse": 0})),
+        ] {
+            let message = session.run(command, params).expect_err(command).to_string();
+            assert!(message.contains("read-only"), "{command}: {message}");
+        }
+        // Formatting without replacing writes nothing, so it still answers on a pinned tab.
+        let formatted = session
+            .run("sql.format", json!({"replace": false, "sql": "select 1"}))
+            .expect("a read-only format");
+        assert_eq!(formatted["lines"], 1, "{formatted}");
     }
 }

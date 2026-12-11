@@ -437,6 +437,132 @@ fn the_wizard_infers_dates_and_reports_an_empty_column() {
     );
 }
 
+/// The wizard's mapping is the one the commit will use: a column the person did not map is skipped,
+/// and the report says so by name — a silent skip is the failure this phase exists to prevent.
+#[test]
+fn the_wizard_applies_a_mapping_and_names_the_skipped_columns() {
+    let mut f = Fixture::new("wizard-mapping");
+    f.sql("CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT, joined TEXT)");
+    f.sql("INSERT INTO people (id, email, joined) VALUES (99, 'old@x.y', '2020-01-01')");
+    let path = f.file(
+        "p.csv",
+        "id,mail,joined,extra\n1,a@b.c,2024-01-31,ignored\n",
+    );
+    let out = f.run(
+        "tools.importWizard",
+        json!({
+            "conn": f.conn.clone(), "path": path, "table": "people",
+            "columnMapping": ["mail=email"],
+        }),
+    );
+    assert_eq!(out["writes"], json!(0), "{out}");
+    let columns = out["columns"].as_array().expect("columns");
+    let by = |name: &str| {
+        columns
+            .iter()
+            .find(|c| c["source"] == json!(name))
+            .unwrap_or_else(|| panic!("{name}"))
+            .clone()
+    };
+    assert_eq!(by("mail")["target"], json!("email"), "{out}");
+    assert_eq!(by("mail")["target_type"], json!("TEXT"), "{out}");
+    for skipped in ["id", "joined", "extra"] {
+        assert_eq!(by(skipped)["target"], json!(null), "{skipped}: {out}");
+    }
+    let notes = out["notes"].as_array().expect("notes");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.as_str().unwrap_or("") == "column 'id' is not mapped; it will be skipped"),
+        "{out}"
+    );
+    assert_eq!(f.count("people"), 1, "the wizard wrote a row");
+}
+
+#[test]
+fn the_wizard_refuses_a_target_the_table_lacks() {
+    let mut f = Fixture::new("wizard-mapping-unknown");
+    f.sql("CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT)");
+    let path = f.file("p.csv", "mail\na@b.c\n");
+    let err = f
+        .try_run(
+            "tools.importWizard",
+            json!({
+                "conn": f.conn.clone(), "path": path, "table": "people",
+                "columnMapping": ["mail=nope"],
+            }),
+        )
+        .expect_err("an unknown target must be refused");
+    assert!(
+        err.message()
+            .contains("the table people has no column 'nope'"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_wizard_refuses_two_sources_into_one_column() {
+    let mut f = Fixture::new("wizard-mapping-duplicate");
+    f.sql("CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT)");
+    let path = f.file("p.csv", "id,mail,joined\n1,a@b.c,2024-01-31\n");
+    let err = f
+        .try_run(
+            "tools.importWizard",
+            json!({
+                "conn": f.conn.clone(), "path": path, "table": "people",
+                "columnMapping": ["mail=email", "joined=email"],
+            }),
+        )
+        .expect_err("two sources into one column is a race");
+    assert!(
+        err.message()
+            .contains("two sources map to 'email'; a column takes one source"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_wizard_refuses_a_mapping_for_a_missing_table() {
+    let mut f = Fixture::new("wizard-mapping-missing");
+    let path = f.file("p.csv", "mail\na@b.c\n");
+    let err = f
+        .try_run(
+            "tools.importWizard",
+            json!({
+                "conn": f.conn.clone(), "path": path, "table": "missing",
+                "columnMapping": ["mail=email"],
+            }),
+        )
+        .expect_err("a mapping needs a table to map into");
+    assert!(
+        err.message()
+            .contains("columnMapping needs an existing table"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_wizard_notes_a_type_mismatch_through_a_mapping() {
+    let mut f = Fixture::new("wizard-mapping-type");
+    f.sql("CREATE TABLE people (id INTEGER PRIMARY KEY, email TEXT)");
+    let path = f.file("p.csv", "mail\n17\n23\n");
+    let out = f.run(
+        "tools.importWizard",
+        json!({
+            "conn": f.conn.clone(), "path": path, "table": "people",
+            "columnMapping": ["mail=email"],
+        }),
+    );
+    let notes = out["notes"].as_array().expect("notes");
+    assert!(
+        notes.iter().any(|n| n
+            .as_str()
+            .unwrap_or("")
+            .contains("infers as integer but the table holds TEXT")),
+        "{out}"
+    );
+}
+
 // ---------------------------------------------------------------- step 7: backup filters
 
 #[test]
@@ -926,6 +1052,76 @@ fn the_import_wizard_previews_a_dbf_without_writing() {
         !objects["objects"].to_string().contains("people"),
         "the wizard writes nothing: {objects}"
     );
+}
+
+// ---------------------------------------------------------------- dbf export
+
+#[test]
+fn a_dbf_export_round_trips_through_the_reader() {
+    let dir = std::env::temp_dir().join(format!("nook-dbf-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("people.dbf");
+    let columns = vec!["id".to_string(), "name".to_string()];
+    let rows = vec![
+        vec!["1".to_string(), "Ada".to_string()],
+        vec!["2".to_string(), String::new()],
+    ];
+    nook_engine::dbf::write(&path, &columns, &rows).expect("write dbf");
+    let header = std::fs::read(&path).expect("read header");
+    // The date is the run's own, not a constant: year byte is years since 1900.
+    assert!(header[1] >= 124, "header year byte {}", header[1]);
+    assert!(
+        (1..=12).contains(&header[2]) && (1..=31).contains(&header[3]),
+        "header date {}-{}",
+        header[2],
+        header[3]
+    );
+    let mut reader = nook_engine::dbf::open(&path).expect("reopen dbf");
+    assert_eq!(reader.columns(), vec!["ID", "NAME"]);
+    assert_eq!(reader.header().record_count, 2);
+    let read: Vec<Vec<String>> = (&mut reader).map(|r| r.expect("read record")).collect();
+    assert_eq!(read, rows);
+}
+
+#[test]
+fn a_dbf_export_refuses_a_cell_wider_than_254_bytes() {
+    let dir = std::env::temp_dir().join(format!("nook-dbf-wide-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("wide.dbf");
+    let err = nook_engine::dbf::write(&path, &["name".to_string()], &[vec!["x".repeat(255)]])
+        .expect_err("255 bytes is refused");
+    assert!(err.message().contains("name"), "{err}");
+    assert!(err.message().contains("row 0"), "{err}");
+}
+
+#[test]
+fn a_dbf_export_gives_normalised_column_names_distinct_suffixes() {
+    let dir = std::env::temp_dir().join(format!("nook-dbf-names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("names.dbf");
+    let columns = vec!["first name".to_string(), "first_name".to_string()];
+    nook_engine::dbf::write(&path, &columns, &[vec!["a".into(), "b".into()]]).expect("write dbf");
+    let reader = nook_engine::dbf::open(&path).expect("reopen dbf");
+    let names = reader.columns();
+    assert_eq!(names.len(), 2);
+    assert!(names[0] != names[1], "{names:?}");
+    assert!(names.iter().all(|n| n.len() <= 10), "{names:?}");
+}
+
+#[test]
+fn a_dbf_export_round_trips_non_ascii_cells_byte_exact() {
+    let dir = std::env::temp_dir().join(format!("nook-dbf-utf8-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("utf8.dbf");
+    let rows = vec![vec!["Zoë".to_string()]];
+    nook_engine::dbf::write(&path, &["name".to_string()], &rows).expect("write dbf");
+    let mut reader = nook_engine::dbf::open(&path).expect("reopen dbf");
+    let read: Vec<Vec<String>> = (&mut reader).map(|r| r.expect("read record")).collect();
+    assert_eq!(read, rows);
 }
 
 // ---------------------------------------------------------------- bound writes

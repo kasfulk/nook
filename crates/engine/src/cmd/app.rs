@@ -1,4 +1,8 @@
 //! Application-level commands: settings, tabs, snippets, help, project files.
+//!
+//! The `platform.*` support table is static: it reports what CI and the release workflow prove for
+//! this build, not what a probe on the current host happens to find. `keychain_available()` answers
+//! for the current machine, so using it here would misreport a command run on another OS.
 
 use nook_core::{Error, Result};
 use serde_json::json;
@@ -23,6 +27,10 @@ pub fn commands() -> Vec<CommandSpec> {
         CommandSpec::new("app.about", "About Nook", "Help", about),
         CommandSpec::new("app.platform", "Platform information", "Help", platform)
             .help("Build target, UI toolkit and where the configuration lives."),
+        CommandSpec::new("platform.windows", "Windows build", "Help", platform_windows)
+            .help("Build support for Windows and the evidence behind it."),
+        CommandSpec::new("platform.linux", "Linux build", "Help", platform_linux)
+            .help("Build support for Linux and the evidence behind it."),
         CommandSpec::new("platform.i18n", "Language", "App", i18n)
             .params(r#"{"locale":"id"}"#)
             .help("Report the chrome's languages, or set one. Only the UI's own strings translate; an error the engine raises stays English."),
@@ -30,6 +38,9 @@ pub fn commands() -> Vec<CommandSpec> {
             .help("The live JSON control channel: port, key file, methods. `--control <port>` starts it."),
         CommandSpec::new("platform.cli", "Command line", "App", cli_info)
             .help("The `nook-cli` binary: version, command count, and whether it is on PATH."),
+        CommandSpec::new("data.typeColors", "Data type colours", "Data", type_colors)
+            .params(r#"{"colours":{"number":"accent"}}"#)
+            .help("The theme colour the grid paints per data type class. Without params the current map reads back; `colours` changes the named classes, `reset` restores the defaults. Classes: number, date, boolean, json, blob. Colours: text, text_dim, text_faint, accent, info, ok, warn, error."),
         CommandSpec::new("app.mcp", "MCP server", "Help", mcp_info)
             .help("How an agent reaches Nook: every command is an MCP tool."),
         CommandSpec::new("tab.new", "New query tab", "App", new_query_tab)
@@ -96,6 +107,7 @@ fn get_settings(session: &mut Session, _p: &crate::Params) -> Result<serde_json:
         "keyword_case": match s.keyword_case { KeywordCase::Upper => "upper", KeywordCase::Lower => "lower", KeywordCase::Preserve => "preserve" },
         "show_system_objects": s.show_system_objects,
         "max_blob_bytes": s.max_blob_bytes,
+        "type_colors": s.type_colors,
         "ai": {
             "provider": s.ai.provider.as_str(),
             "model": s.ai.model(),
@@ -201,7 +213,7 @@ fn set_setting(session: &mut Session, p: &crate::Params) -> Result<serde_json::V
         other => {
             return Err(Error::config(format!(
                 "unknown preference '{other}'; try theme, density, page_size, max_rows, font_size, confirm_destructive, safe_mode, auto_commit_edits, keyword_case, show_system_objects, max_blob_bytes, ai_provider, ai_model, ai_base_url, ai_max_tokens, ai_temperature, ai_timeout"
-            )))
+            )));
         }
     }
     session.log(Level::Info, format!("{key} = {value}"));
@@ -291,6 +303,79 @@ fn platform(_session: &mut Session, _p: &crate::Params) -> Result<serde_json::Va
     }))
 }
 
+fn platform_windows(session: &mut Session, p: &crate::Params) -> Result<serde_json::Value> {
+    platform_support_row(session, p, "windows")
+}
+
+fn platform_linux(session: &mut Session, p: &crate::Params) -> Result<serde_json::Value> {
+    platform_support_row(session, p, "linux")
+}
+
+/// Both platform ids share this one table; only the row selected by the id differs.
+fn platform_support_row(
+    _session: &mut Session,
+    _p: &crate::Params,
+    platform: &'static str,
+) -> Result<serde_json::Value> {
+    // `None` means no OS keychain backend (Windows); `Some` names the CLI the backend shells out to.
+    const TARGETS: &[(&str, bool, &str, &str, Option<&str>)] = &[
+        (
+            "windows",
+            true,
+            "windows-latest",
+            "x86_64-pc-windows-msvc",
+            None,
+        ),
+        (
+            "linux",
+            true,
+            "ubuntu-latest",
+            "x86_64-unknown-linux-gnu",
+            Some("secret-tool"),
+        ),
+        (
+            "macos",
+            true,
+            "macos-latest",
+            "aarch64-apple-darwin",
+            Some("security"),
+        ),
+        (
+            "macos",
+            true,
+            "macos-latest",
+            "x86_64-apple-darwin",
+            Some("security"),
+        ),
+    ];
+
+    let row = TARGETS
+        .iter()
+        .find(|(name, ..)| *name == platform)
+        .ok_or_else(|| Error::not_found(format!("unknown platform '{platform}'")))?;
+    let keychain = match row.4 {
+        Some(binary) => json!(binary),
+        None => json!(false),
+    };
+    Ok(json!({
+        "platform": row.0,
+        "supported": row.1,
+        "ci": row.2,
+        "release_target": row.3,
+        "keychain": keychain,
+        "targets": TARGETS.iter().map(|(name, supported, ci, target, keychain)| json!({
+            "platform": name,
+            "supported": supported,
+            "ci": ci,
+            "release_target": target,
+            "keychain": match keychain {
+                Some(binary) => json!(binary),
+                None => json!(false),
+            },
+        })).collect::<Vec<_>>(),
+    }))
+}
+
 /// The chrome's languages, or a switch between them. `locale` is a preference, so it is written to
 /// the profile store and read back on the next run, the way `density` is.
 fn i18n(session: &mut Session, p: &crate::Params) -> Result<serde_json::Value> {
@@ -319,6 +404,57 @@ fn i18n(session: &mut Session, p: &crate::Params) -> Result<serde_json::Value> {
         "languages": nook_ui_languages(),
         "saved": true,
     }))
+}
+
+/// The colours the grid paints per data type class. A preference like `locale`: written to the
+/// profile store and read back on the next run.
+fn type_colors(session: &mut Session, p: &crate::Params) -> Result<serde_json::Value> {
+    if p.get("reset").and_then(|v| v.as_bool()) == Some(true) {
+        session.settings.type_colors = crate::default_type_colors();
+        save_type_colors(session)?;
+    }
+    if let Some(raw) = p.raw().get("colours") {
+        let serde_json::Value::Object(entries) = raw else {
+            return Err(Error::config(format!(
+                "parameter 'colours' must be an object mapping a class to a colour, got {}",
+                crate::json_kind(raw)
+            )));
+        };
+        // Validated whole before any of it is applied, so one bad entry changes nothing.
+        let mut next = session.settings.type_colors.clone();
+        for (class, name) in entries {
+            if !crate::TYPE_COLOUR_CLASSES.contains(&class.as_str()) {
+                return Err(Error::config(format!(
+                    "unknown data type class '{class}'; try {}",
+                    crate::TYPE_COLOUR_CLASSES.join(", ")
+                )));
+            }
+            let Some(text) = name
+                .as_str()
+                .filter(|n| crate::TYPE_COLOUR_NAMES.contains(n))
+            else {
+                return Err(Error::config(format!(
+                    "colour for '{class}' must be one of {}; got {}",
+                    crate::TYPE_COLOUR_NAMES.join(", "),
+                    crate::json_kind(name)
+                )));
+            };
+            next.insert(class.clone(), text.to_owned());
+        }
+        session.settings.type_colors = next;
+        save_type_colors(session)?;
+    }
+    Ok(json!({
+        "colours": session.settings.type_colors,
+        "classes": crate::TYPE_COLOUR_CLASSES,
+    }))
+}
+
+fn save_type_colors(session: &mut Session) -> Result<()> {
+    session
+        .profiles
+        .set_setting("type_colors", json!(session.settings.type_colors));
+    session.profiles.save()
 }
 
 /// The languages the UI ships. The engine cannot depend on the UI crate, so the list lives here and
@@ -463,6 +599,7 @@ fn list_tabs(session: &mut Session, _p: &crate::Params) -> Result<serde_json::Va
         "tabs": session.tabs.iter().enumerate().map(|(i, t)| json!({
             "index": i, "id": t.id, "title": t.title, "kind": format!("{:?}", t.kind).to_lowercase(),
             "conn": t.conn, "dirty": t.grid.dirty(),
+            "pinned_rows": t.pinned.as_ref().map(|p| p.result.row_count()),
         })).collect::<Vec<_>>()
     }))
 }
@@ -489,6 +626,7 @@ fn close_tab(session: &mut Session, p: &crate::Params) -> Result<serde_json::Val
 
 fn set_editor_text(session: &mut Session, p: &crate::Params) -> Result<serde_json::Value> {
     let sql = p.str_arg("sql")?;
+    crate::cmd::ensure_writable(session)?;
     let tab = session.active_tab_mut()?;
     tab.sql.text = sql.clone();
     Ok(json!({ "length": sql.chars().count() }))
@@ -587,5 +725,102 @@ mod tests {
         let unknown = set_setting(&mut session, &params(json!({"key": "nope", "value": "1"})))
             .expect_err("unknown key");
         assert!(unknown.to_string().contains("density"), "{unknown}");
+    }
+
+    #[test]
+    fn type_colours_are_a_preference_that_survives_a_restart() {
+        let _guard = scratch_config();
+        let mut session = Session::new();
+
+        let current = type_colors(&mut session, &params(json!({}))).expect("read colours");
+        assert_eq!(current["colours"]["blob"], "info");
+        assert_eq!(current["colours"]["number"], "text");
+        assert_eq!(current["classes"].as_array().map(Vec::len), Some(5));
+
+        let set = type_colors(
+            &mut session,
+            &params(json!({"colours": {"number": "accent", "date": "ok"}})),
+        )
+        .expect("set colours");
+        assert_eq!(set["colours"]["number"], "accent");
+
+        let restarted = Session::new();
+        assert_eq!(restarted.settings.type_colors["date"], "ok");
+
+        let class = type_colors(
+            &mut session,
+            &params(json!({"colours": {"colour": "accent"}})),
+        )
+        .expect_err("no such class");
+        assert!(
+            class
+                .to_string()
+                .contains("try number, date, boolean, json, blob"),
+            "{class}"
+        );
+
+        let hex = type_colors(
+            &mut session,
+            &params(json!({"colours": {"number": "#ff0000"}})),
+        )
+        .expect_err("a hex is not a palette name");
+        assert!(
+            hex.to_string().contains("must be one of text, text_dim"),
+            "{hex}"
+        );
+
+        let kind = type_colors(&mut session, &params(json!({"colours": {"number": 7}})))
+            .expect_err("a number is not a colour name");
+        assert!(kind.to_string().contains("must be one of"), "{kind}");
+
+        let shape = type_colors(&mut session, &params(json!({"colours": 5})))
+            .expect_err("colours must be an object");
+        assert!(shape.to_string().contains("must be an object"), "{shape}");
+
+        assert_eq!(session.settings.type_colors["number"], "accent");
+
+        let reset = type_colors(&mut session, &params(json!({"reset": true}))).expect("reset");
+        assert_eq!(reset["colours"]["number"], "text");
+        assert_eq!(reset["colours"]["blob"], "info");
+    }
+
+    #[test]
+    fn platform_support_reports_ci_and_release_evidence() {
+        let mut session = Session::new();
+
+        for (id, fragment) in [("platform.windows", "windows"), ("platform.linux", "linux")] {
+            let out = session.run(id, json!({})).expect("platform support");
+            assert_eq!(out["platform"], fragment, "{id}");
+            assert_eq!(out["supported"], true, "{id}");
+            assert!(
+                out["release_target"]
+                    .as_str()
+                    .expect("release_target is a string")
+                    .contains(fragment),
+                "{id}: {out}"
+            );
+            assert_eq!(
+                out["keychain"],
+                if fragment == "windows" {
+                    json!(false)
+                } else {
+                    json!("secret-tool")
+                },
+                "{id}"
+            );
+
+            let text = out.to_string();
+            assert!(!text.contains("web"), "{id}: {text}");
+
+            let targets = out["targets"].as_array().expect("targets is an array");
+            assert!(
+                targets.iter().any(|t| t["platform"] == "windows"),
+                "{id}: {out}"
+            );
+            assert!(
+                targets.iter().any(|t| t["platform"] == "linux"),
+                "{id}: {out}"
+            );
+        }
     }
 }

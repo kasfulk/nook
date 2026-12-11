@@ -11,12 +11,15 @@
 
 pub mod ai;
 pub mod app;
+pub mod builder;
 pub mod control;
 pub mod dialogs;
 pub mod editor;
 pub mod grid;
 pub mod icons;
+mod icons_lucide;
 pub mod inspector;
+pub mod objects;
 pub mod register;
 pub mod strings;
 pub mod table;

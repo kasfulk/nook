@@ -458,7 +458,7 @@ fn head(ui: &mut egui::Ui, tokens: &Tokens, form: &AiForm, close: &mut bool) {
                 ui,
                 tokens,
                 "Close",
-                None,
+                Some(Mark::Glyph(Glyph::X)),
                 tokens.panel_high,
                 Emphasis::Plain,
                 true,
@@ -991,8 +991,7 @@ fn foot(
             if design::toolbar_button(
                 ui,
                 tokens,
-                "Cancel",
-                None,
+                "Cancel", Some(Mark::Glyph(Glyph::Ban)) ,
                 tokens.panel_high,
                 Emphasis::Plain,
                 true,

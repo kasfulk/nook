@@ -111,12 +111,23 @@ written for a SQL engine. Six implementations:
   `SET SHOWPLAN_ALL` (no `analyze`), identity columns take `IDENTITY_INSERT` wrappers on
   dump and transfer.
 - **Redis** (sync blocking client). The console runs one RESP command line per
-  submission; `run_script` splits on newlines. The catalog is a single `keys` table
-  over `db{n}`; grid pages walk `SCAN` from cursor 0 each time. Read-only profiles
-  allowlist read verbs only.
+  submission; `run_script` splits on newlines. The catalog holds a `keys` table over
+  `db{n}` plus one `hash:<prefix>` table per colon-prefixed key family — the hash
+  table is the editable grid (rows are `key`/`field`/`value`); paging walks `SCAN`
+  from cursor 0 each time. Read-only profiles allowlist read verbs only.
 - **MongoDB** (official driver, tokio via `asyncrt`). The console runs one JSON
   run-command document per submission; catalog columns are sampled from 20
   documents per collection. Read-only profiles allowlist read commands only.
+
+Both non-SQL drivers carry the same grid write path as the SQL ones: `RowWrite` is
+planned by the engine from the cell edit, `preview_rows` paints the command that will
+land, and `apply_rows` executes it — no dialect, no statement. Redis edits a hash
+field through a Lua compare-and-swap; MongoDB filters the update on `_id` plus the
+value the grid read. A `Set` or `Delete` that touches nothing is refused, not
+reported as applied. There is no transaction to roll back, so the first refusal stops
+the batch and the message names how many earlier edits already landed. `backup.dump`
+writes a RESP script or a `insertMany` document for these engines instead of asking
+for a dialect; replaying the script is the restore.
 
 ## AI
 

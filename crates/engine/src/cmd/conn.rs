@@ -64,6 +64,9 @@ pub fn commands() -> Vec<CommandSpec> {
             .params(r#"{"order":["local","stage"]}"#),
         CommandSpec::new("conn.setColor", "Set the tree colour", "Connection", set_color)
             .params(r##"{"conn":"local","color":"#7aa2f7"}"##),
+        CommandSpec::new("conn.settingsFile", "Connection settings file", "Connection", settings_file)
+            .params(r#"{"action":"export","path":"~/connections.json","ids":["local"]} or {"action":"import","path":"~/connections.json","overwrite":true,"confirm":true}"#)
+            .help("Move saved connection profiles as a JSON bundle. Credential-named keys are omitted and named in the answer; import checks every entry before writing anything. Overwriting existing profiles asks for confirmation."),
     ]
 }
 
@@ -128,6 +131,130 @@ fn set_color(session: &mut Session, p: &crate::Params) -> Result<serde_json::Val
     Ok(json!({ "conn": id, "color": color }))
 }
 
+/// Move saved connection profiles as a portable JSON bundle. Both directions keep the profile
+/// store as the source of truth; only the bundle crosses machines.
+fn settings_file(session: &mut Session, p: &crate::Params) -> Result<serde_json::Value> {
+    match p.str_opt("action").as_deref() {
+        Some("export") => settings_file_export(session, p),
+        Some("import") => settings_file_import(session, p),
+        _ => Err(Error::config("pass \"action\": \"export\" or \"import\"")),
+    }
+}
+
+fn settings_file_export(session: &mut Session, p: &crate::Params) -> Result<serde_json::Value> {
+    let path = crate::cmd::grid::expand(&p.str_arg("path")?, &session.home);
+    let wanted = p.list("ids");
+    let profiles: Vec<&ConnectionConfig> = session
+        .profiles
+        .profiles
+        .iter()
+        .filter(|cfg| wanted.is_empty() || wanted.iter().any(|id| id == &cfg.id || id == &cfg.name))
+        .collect();
+    if profiles.is_empty() {
+        return Err(Error::not_found(match wanted.is_empty() {
+            true => "there are no connections to export".to_string(),
+            false => format!("no connection named {}", wanted.join(", ")),
+        }));
+    }
+    // The same credential guard as `job.export`: a new secret field on ConnectionConfig is covered
+    // without another list of names to keep in step.
+    let mut stripped: Vec<String> = Vec::new();
+    let mut exported: Vec<serde_json::Value> = Vec::new();
+    for cfg in &profiles {
+        let mut value = serde_json::to_value(cfg).map_err(|e| Error::config(e.to_string()))?;
+        crate::cmd::ops::strip_secrets(&mut value, &mut stripped);
+        exported.push(value);
+    }
+    let bundle = json!({
+        "version": 1,
+        "secrets": "omitted",
+        "connections": exported,
+    });
+    let text = serde_json::to_string_pretty(&bundle).map_err(|e| Error::config(e.to_string()))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Error::io(format!("create {}: {e}", parent.display())))?;
+    }
+    std::fs::write(&path, text).map_err(|e| Error::io(format!("write {}: {e}", path.display())))?;
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "connections": profiles.len(),
+        "ids": profiles.iter().map(|cfg| cfg.id.clone()).collect::<Vec<_>>(),
+        "stripped": stripped,
+    }))
+}
+
+fn settings_file_import(session: &mut Session, p: &crate::Params) -> Result<serde_json::Value> {
+    let path = crate::cmd::grid::expand(&p.str_arg("path")?, &session.home);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| Error::io(format!("read {}: {e}", path.display())))?;
+    let bundle: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|e| Error::config(format!("{}: not a connection bundle: {e}", path.display())))?;
+    let Some(list) = bundle.get("connections").and_then(|v| v.as_array()) else {
+        return Err(Error::config(format!(
+            "{}: a connection bundle needs a \"connections\" array",
+            path.display()
+        )));
+    };
+    // Parse and check every entry before the first `upsert`: a bad second entry must leave the
+    // profile file byte-identical, not half-imported.
+    let mut incoming: Vec<ConnectionConfig> = Vec::new();
+    for entry in list {
+        let cfg: ConnectionConfig = serde_json::from_value(entry.clone()).map_err(|e| {
+            Error::config(format!(
+                "{}: a connection is not shaped like a profile: {e}",
+                path.display()
+            ))
+        })?;
+        if cfg.id.trim().is_empty() || cfg.name.trim().is_empty() {
+            return Err(Error::config(format!(
+                "{}: a connection needs an id and a name",
+                path.display()
+            )));
+        }
+        // Two entries with one id would make the answer lie: without `overwrite` the second is
+        // reported as skipped though it never reached the store, and with it the bundle silently
+        // keeps whichever came last. A bundle is written by one export, so a duplicate is a bug.
+        if let Some(duplicate) = incoming.iter().find(|c: &&ConnectionConfig| c.id == cfg.id) {
+            return Err(Error::config(format!(
+                "{}: connection '{}' appears twice",
+                path.display(),
+                duplicate.id
+            )));
+        }
+        incoming.push(cfg);
+    }
+    let overwrite = p.bool_opt("overwrite", false);
+    if overwrite
+        && incoming
+            .iter()
+            .any(|cfg| session.profiles.get(&cfg.id).is_some())
+    {
+        super::schema::require_confirm(session, p, "overwrite saved connections")?;
+    }
+    let mut imported = 0usize;
+    let mut skipped: Vec<String> = Vec::new();
+    let mut replaced: Vec<String> = Vec::new();
+    for cfg in incoming {
+        let id = cfg.id.clone();
+        let exists = session.profiles.get(&id).is_some();
+        if exists && !overwrite {
+            skipped.push(id);
+            continue;
+        }
+        session.profiles.upsert(cfg)?;
+        if exists {
+            replaced.push(id);
+        } else {
+            imported += 1;
+        }
+    }
+    Ok(json!({
+        "imported": imported,
+        "skipped": skipped,
+        "replaced": replaced,
+    }))
+}
 fn list(session: &mut Session, _p: &crate::Params) -> Result<serde_json::Value> {
     Ok(json!({
         "active": session.active_conn,
@@ -992,5 +1119,214 @@ mod tests {
             "{out}"
         );
         assert!(out["tunnel"].is_null(), "{out}");
+    }
+    #[test]
+    fn settings_file_export_omits_credential_values() {
+        let _guard = crate::test_support::scratch_config();
+        let mut session = Session::new();
+        let mut cfg = profile("secretive");
+        cfg.password = Some("hunter2".into());
+        session.profiles.upsert(cfg).expect("save profile");
+
+        let path = session.home.join("settings-export.json");
+        let out = session
+            .run(
+                "conn.settingsFile",
+                json!({"action": "export", "path": path.to_string_lossy()}),
+            )
+            .expect("export");
+
+        let text = std::fs::read_to_string(&path).expect("read bundle");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert_eq!(out["connections"], 1);
+        assert_eq!(out["ids"][0], "secretive");
+        assert!(
+            out["stripped"]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|key| key == "password")),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn settings_file_round_trip_restores_profiles() {
+        let _guard = crate::test_support::scratch_config();
+        let mut session = Session::new();
+        let pairs = [("one", "db1.example.com"), ("two", "db2.example.com")];
+        for (id, host) in pairs {
+            let mut cfg = profile(id);
+            cfg.name = format!("Profile {id}");
+            cfg.host = host.into();
+            cfg.user = "reader".into();
+            cfg.database = "shop".into();
+            cfg.group = "work".into();
+            cfg.connect_timeout_s = 42;
+            session.profiles.upsert(cfg).expect("save profile");
+        }
+
+        let path = session.home.join("settings-roundtrip.json");
+        session
+            .run(
+                "conn.settingsFile",
+                json!({"action": "export", "path": path.to_string_lossy()}),
+            )
+            .expect("export");
+        session.profiles.profiles.clear();
+        session.profiles.save().expect("clear store");
+
+        let out = session
+            .run(
+                "conn.settingsFile",
+                json!({"action": "import", "path": path.to_string_lossy()}),
+            )
+            .expect("import");
+        assert_eq!(out["imported"], 2);
+        assert_eq!(out["skipped"].as_array().map(Vec::len), Some(0));
+
+        let reloaded = ProfileStore::load().expect("reload");
+        for (id, host) in pairs {
+            let cfg = reloaded.get(id).expect("profile");
+            assert_eq!(cfg.host, host);
+            assert_eq!(cfg.name, format!("Profile {id}"));
+            assert_eq!(cfg.user, "reader");
+            assert_eq!(cfg.database, "shop");
+            assert_eq!(cfg.group, "work");
+            assert_eq!(cfg.connect_timeout_s, 42);
+            assert_eq!(cfg.password, None);
+        }
+    }
+
+    #[test]
+    fn settings_file_import_refuses_a_bad_entry_before_writing() {
+        let _guard = crate::test_support::scratch_config();
+        let mut session = Session::new();
+        let mut cfg = profile("keep");
+        cfg.host = "original.example.com".into();
+        session.profiles.upsert(cfg).expect("save profile");
+
+        let before = std::fs::read(crate::profiles::profiles_path()).expect("read before");
+        let mut second = serde_json::to_value(profile("broken")).expect("second value");
+        second
+            .as_object_mut()
+            .expect("second object")
+            .remove("name");
+        let bundle = json!({
+            "version": 1,
+            "secrets": "omitted",
+            "connections": [serde_json::to_value(profile("keep")).expect("first value"), second],
+        });
+        let path = session.home.join("settings-broken.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&bundle).expect("pretty"),
+        )
+        .expect("write bundle");
+
+        let err = session
+            .run(
+                "conn.settingsFile",
+                json!({"action": "import", "path": path.to_string_lossy()}),
+            )
+            .expect_err("refused");
+        let message = err.to_string();
+        assert!(
+            message.contains(&path.to_string_lossy().to_string()),
+            "{message}"
+        );
+        assert!(message.contains("name"), "{message}");
+        assert_eq!(
+            std::fs::read(crate::profiles::profiles_path()).expect("read after"),
+            before
+        );
+    }
+
+    #[test]
+    fn settings_file_import_refuses_duplicate_ids() {
+        let _guard = crate::test_support::scratch_config();
+        let mut session = Session::new();
+        let before = std::fs::read(crate::profiles::profiles_path()).unwrap_or_default();
+        let bundle = json!({
+            "version": 1,
+            "secrets": "omitted",
+            "connections": [serde_json::to_value(profile("twice")).expect("first"),
+                            serde_json::to_value(profile("twice")).expect("second")],
+        });
+        let path = session.home.join("settings-duplicate.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&bundle).expect("pretty"),
+        )
+        .expect("write bundle");
+
+        let message = session
+            .run(
+                "conn.settingsFile",
+                json!({"action": "import", "path": path.to_string_lossy()}),
+            )
+            .expect_err("refused")
+            .to_string();
+        assert!(message.contains("twice"), "{message}");
+        assert_eq!(
+            std::fs::read(crate::profiles::profiles_path()).unwrap_or_default(),
+            before
+        );
+    }
+
+    #[test]
+    fn settings_file_overwrite_needs_confirmation() {
+        let _guard = crate::test_support::scratch_config();
+        let mut session = Session::new();
+        let mut cfg = profile("existing");
+        cfg.host = "old.example.com".into();
+        session.profiles.upsert(cfg).expect("save profile");
+
+        let path = session.home.join("settings-overwrite.json");
+        session
+            .run(
+                "conn.settingsFile",
+                json!({"action": "export", "path": path.to_string_lossy()}),
+            )
+            .expect("export");
+        let mut bundle: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
+        bundle["connections"][0]["host"] = json!("new.example.com");
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&bundle).expect("pretty"),
+        )
+        .expect("write bundle");
+
+        let refused = session
+            .run(
+                "conn.settingsFile",
+                json!({"action": "import", "path": path.to_string_lossy(), "overwrite": true}),
+            )
+            .expect_err("refused");
+        assert!(refused.to_string().contains("confirm"), "{refused}");
+        assert_eq!(
+            ProfileStore::load()
+                .expect("reload")
+                .get("existing")
+                .expect("profile")
+                .host,
+            "old.example.com"
+        );
+
+        let out = session
+            .run(
+                "conn.settingsFile",
+                json!({"action": "import", "path": path.to_string_lossy(), "overwrite": true, "confirm": true}),
+            )
+            .expect("overwrite");
+        assert_eq!(out["imported"], 0);
+        assert_eq!(out["replaced"][0], "existing");
+        assert_eq!(
+            ProfileStore::load()
+                .expect("reload")
+                .get("existing")
+                .expect("profile")
+                .host,
+            "new.example.com"
+        );
     }
 }

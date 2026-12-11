@@ -204,3 +204,218 @@ fn redis_status_variables_processes_users() {
         .expect("switch to current database");
     assert_eq!(db["database"], "db0", "switch returns the db label");
 }
+
+/// Row index of the first page row whose `column` renders as `value`.
+fn row_where(session: &Session, tab: usize, column: &str, value: &str) -> Option<usize> {
+    let grid = &session.tabs.get(tab)?.grid;
+    let at = grid.result.columns.iter().position(|c| c == column)?;
+    grid.result
+        .rows
+        .iter()
+        .position(|row| row.get(at).map(|cell| cell.as_text()) == Some(value.to_string()))
+}
+
+#[test]
+fn redis_hash_grid_edits_inserts_and_deletes() {
+    let Some((mut session, _)) = open() else {
+        return;
+    };
+    session
+        .run("sql.run", json!({"sql": "DEL nookgridg:1"}))
+        .expect("clean");
+    session
+        .run("sql.run", json!({"sql": "HSET nookgridg:1 name Ada"}))
+        .expect("seed");
+    let out = session
+        .run("grid.open", json!({"table": "db0.hash:nookgridg:"}))
+        .expect("hash opens as a grid");
+    assert_eq!(out["primary_key"], json!(["key", "field"]), "{out}");
+    assert_eq!(out["rows"], 1, "one field is one row: {out}");
+    let tab = session.active_tab.expect("grid tab is active");
+
+    let staged = session
+        .run(
+            "grid.editCell",
+            json!({"row": 0, "column": "value", "value": "Grace"}),
+        )
+        .expect("stage the field edit");
+    assert!(
+        staged["sql"].as_str().unwrap_or_default().contains("HSET"),
+        "the preview is the command that lands: {staged}"
+    );
+    let applied = session.run("grid.apply", json!({})).expect("apply");
+    assert_eq!(applied["applied"], 1, "{applied}");
+    assert_eq!(applied["transactional"], false);
+    let read = session
+        .run("sql.run", json!({"sql": "HGET nookgridg:1 name"}))
+        .expect("read back");
+    assert_eq!(read["data"][0][0], "Grace");
+
+    session
+        .run(
+            "grid.insertRow",
+            json!({"values": {"key": "nookgridg:1", "field": "age", "value": "36"}}),
+        )
+        .expect("stage the insert");
+    session.run("grid.apply", json!({})).expect("apply insert");
+    let read = session
+        .run("sql.run", json!({"sql": "HGET nookgridg:1 age"}))
+        .expect("read insert");
+    assert_eq!(read["data"][0][0], "36");
+
+    let row = row_where(&session, tab, "field", "age").expect("the new field is on the page");
+    session
+        .run("grid.deleteRow", json!({"row": row}))
+        .expect("stage the delete");
+    session.run("grid.apply", json!({})).expect("apply delete");
+    let read = session
+        .run("sql.run", json!({"sql": "HGET nookgridg:1 age"}))
+        .expect("read after delete");
+    assert!(read["data"][0][0].is_null(), "the field is gone");
+    session
+        .run("sql.run", json!({"sql": "DEL nookgridg:1"}))
+        .ok();
+}
+
+#[test]
+fn redis_grid_refuses_a_field_that_moved_under_it() {
+    let Some((mut session, _)) = open() else {
+        return;
+    };
+    session
+        .run("sql.run", json!({"sql": "DEL nookgrids:stale"}))
+        .expect("clean");
+    session
+        .run("sql.run", json!({"sql": "HSET nookgrids:stale name Ada"}))
+        .expect("seed");
+    session
+        .run("grid.open", json!({"table": "db0.hash:nookgrids:"}))
+        .expect("grid opens");
+    let row = row_where(
+        &session,
+        session.active_tab.unwrap(),
+        "key",
+        "nookgrids:stale",
+    )
+    .expect("the row is on the page");
+    session
+        .run(
+            "grid.editCell",
+            json!({"row": row, "column": "value", "value": "Grace"}),
+        )
+        .expect("stage");
+    // Someone else edits the same field between the read and the apply.
+    session
+        .run(
+            "sql.run",
+            json!({"sql": "HSET nookgrids:stale name Someone"}),
+        )
+        .expect("outside edit");
+    let err = session
+        .run("grid.apply", json!({}))
+        .expect_err("a stale field is refused, not overwritten");
+    assert!(
+        err.message().contains("reload"),
+        "the refusal says what to do: {}",
+        err.message()
+    );
+    let read = session
+        .run("sql.run", json!({"sql": "HGET nookgrids:stale name"}))
+        .expect("read back");
+    assert_eq!(read["data"][0][0], "Someone", "the outside write stands");
+    session
+        .run("sql.run", json!({"sql": "DEL nookgrids:stale"}))
+        .ok();
+}
+
+#[test]
+fn redis_hash_dump_replays_into_the_same_fields() {
+    let Some((mut session, _)) = open() else {
+        return;
+    };
+    session
+        .run("sql.run", json!({"sql": "DEL nookgridd:dump"}))
+        .expect("clean");
+    let mut fields = String::new();
+    for i in 0..40 {
+        fields.push_str(&format!(" f{i} v{i}"));
+    }
+    session
+        .run(
+            "sql.run",
+            json!({"sql": format!("HSET nookgridd:dump{fields}")}),
+        )
+        .expect("seed");
+    let path = std::env::temp_dir().join("nook-grid-dump.redis");
+    let out = session
+        .run(
+            "backup.dump",
+            json!({"path": path.to_string_lossy(), "tables": ["db0.hash:nookgridd:"]}),
+        )
+        .expect("dump");
+    println!("OUT {out}");
+    assert_eq!(out["restorable"], false);
+    let script = std::fs::read_to_string(&path).expect("dump written");
+    assert!(script.contains("HSET"), "the dump is RESP: {script}");
+
+    session
+        .run("sql.run", json!({"sql": "DEL nookgridd:dump"}))
+        .expect("wipe");
+    session
+        .run("sql.run", json!({"sql": script}))
+        .expect("the dump replays as commands");
+    for i in 0..40 {
+        let read = session
+            .run(
+                "sql.run",
+                json!({"sql": format!("HGET nookgridd:dump f{i}")}),
+            )
+            .expect("read back");
+        assert_eq!(read["data"][0][0], format!("v{i}"));
+    }
+    session
+        .run("sql.run", json!({"sql": "DEL nookgridd:dump"}))
+        .ok();
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn redis_hash_transfers_into_sqlite() {
+    let Some((mut session, _)) = open() else {
+        return;
+    };
+    session
+        .run("sql.run", json!({"sql": "DEL nookgridx:xfer"}))
+        .expect("clean");
+    session
+        .run("sql.run", json!({"sql": "HSET nookgridx:xfer a 1 b 2"}))
+        .expect("seed");
+    let uri = std::env::var("NOOK_REDIS_URI").unwrap_or_default();
+    let src_cfg = nook_core::ConnectionConfig::parse(&uri).expect("redis uri parses");
+    let db = std::env::temp_dir().join(format!("nook-xfer-{}.db", std::process::id()));
+    let dst_cfg = nook_core::ConnectionConfig::parse(&format!("sqlite:{}", db.display()))
+        .expect("sqlite uri parses");
+    let mut src = nook_drivers::open(&src_cfg).expect("redis driver");
+    let mut dst = nook_drivers::open(&dst_cfg).expect("sqlite driver");
+    let catalog = src.catalog().expect("redis catalog");
+    let report = nook_drivers::transfer::transfer(
+        src.as_mut(),
+        dst.as_mut(),
+        &catalog,
+        &["db0.hash:nookgridx:".into()],
+        None,
+        &nook_drivers::transfer::TransferOptions::default(),
+        &mut |_| {},
+    )
+    .expect("transfer");
+    assert_eq!(report.rows(), 2, "two fields land as two rows");
+    let page = dst
+        .fetch_table(None, "hash:nookgridx:", 10, 0, None, None)
+        .expect("read the target table");
+    assert_eq!(page.rows.len(), 2);
+    drop(dst);
+    std::fs::remove_file(&db).ok();
+    session
+        .run("sql.run", json!({"sql": "DEL nookgridx:xfer"}))
+        .ok();
+}

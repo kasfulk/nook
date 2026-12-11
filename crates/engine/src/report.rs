@@ -433,10 +433,10 @@ pub fn aggregate_sql(
         }
     };
     let group = quote_ident(group_column, dialect);
-    let limit = limit.clamp(1, 100_000);
     Ok(format!(
-        "SELECT {group} AS label, {expr} AS value FROM {} GROUP BY {group} ORDER BY value DESC LIMIT {limit};",
-        quote_qualified(table.schema.as_deref(), &table.name, dialect)
+        "SELECT {group} AS label, {expr} AS value FROM {} GROUP BY {group} ORDER BY value DESC{};",
+        quote_qualified(table.schema.as_deref(), &table.name, dialect),
+        crate::builder::limit_tail(dialect, limit)
     ))
 }
 
@@ -521,6 +521,18 @@ mod tests {
         t.columns.push(Column::new("status", "text"));
         t.columns.push(Column::new("amount", "numeric"));
         t
+    }
+
+    #[test]
+    fn aggregate_sql_for_sql_server_uses_offset_fetch() {
+        let t = orders();
+        let sql = aggregate_sql(&t, "status", "sum", Some("amount"), Dialect::SqlServer, 10)
+            .expect("sql");
+        assert!(sql.contains("[public].[orders]"), "{sql}");
+        assert!(
+            sql.ends_with("OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY;"),
+            "{sql}"
+        );
     }
 
     #[test]

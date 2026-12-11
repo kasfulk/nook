@@ -6,7 +6,7 @@ use nook_engine::{ConnState, Session, TabKind, TableRef};
 use crate::app::UiState;
 use crate::icons::{self, Glyph};
 use crate::strings::tr;
-use crate::theme::{self as design, Tokens};
+use crate::theme::{self as design, Mark, Tokens};
 
 /// The design's `.seg` in the tree: which objects the list shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -168,15 +168,21 @@ pub fn show(
         ui.horizontal(|ui| {
             ui.label(RichText::new("Connections").size(13.0).color(tokens.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if design::ghost_button(ui, tokens, "+", true)
+                if design::ghost_button(ui, tokens, "+", None, true)
                     .on_hover_text("New connection")
                     .clicked()
                 {
                     state.open_connection_dialog(None);
                 }
-                if design::ghost_button(ui, tokens, "All", true)
-                    .on_hover_text("Refresh every open connection")
-                    .clicked()
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "All",
+                    Some(Mark::Glyph(Glyph::RefreshCw)),
+                    true,
+                )
+                .on_hover_text("Refresh every open connection")
+                .clicked()
                 {
                     if let Some(index) = session.active_conn {
                         action = TreeAction::Refresh(index);
@@ -586,7 +592,7 @@ pub fn show(
                                         rect.left() + design::INDENT_STEP + 34.0,
                                         rect.center().y,
                                     ),
-                                    Vec2::new(16.0, 14.0),
+                                    Vec2::new(16.0, 16.0),
                                 );
                                 ui.painter().rect_filled(
                                     badge,
@@ -608,11 +614,10 @@ pub fn show(
                                         StrokeKind::Inside,
                                     );
                                 }
-                                ui.painter().text(
-                                    badge.center(),
-                                    Align2::CENTER_CENTER,
-                                    if is_view { "V" } else { "T" },
-                                    tokens.font(9.5),
+                                crate::icons::glyph(
+                                    ui,
+                                    badge.shrink(1.5),
+                                    if is_view { Glyph::Eye } else { Glyph::Table },
                                     if is_view {
                                         tokens.text_dim
                                     } else {
@@ -739,7 +744,15 @@ pub fn show(
                         ui.horizontal(|ui| {
                             ui.add_space(design::INDENT_STEP + 20.0);
                             ui.label(RichText::new("not connected").size(11.0).color(tokens.warn));
-                            if design::ghost_button(ui, tokens, tr("Connect"), true).clicked() {
+                            if design::ghost_button(
+                                ui,
+                                tokens,
+                                tr("Connect"),
+                                Some(Mark::Glyph(Glyph::Plug)),
+                                true,
+                            )
+                            .clicked()
+                            {
                                 action = TreeAction::OpenConnection(index);
                             }
                         });
@@ -871,6 +884,52 @@ mod tests {
 
     /// One click on a disconnected connection card must ask to open it — the fix for "connect
     /// needs two clicks". An already-open card keeps selecting instead of re-connecting.
+    /// The badge in front of a table is a drawn glyph, not the letter `T` (and its view twin is
+    /// the eye). The letters were legible but read as a monogram; the glyphs read as icons.
+    #[test]
+    fn a_table_row_wears_the_table_glyph_not_a_letter() {
+        let session = crate::demo_session();
+        let mut state = UiState::default();
+        let conn_id = session.conns[0].cfg.id.clone();
+        state.tree_expanded.insert(format!("conn:{conn_id}"));
+        state.tree_expanded.insert("schema:0:main".to_string());
+        let tokens = Tokens::of("dark");
+        let ctx = egui::Context::default();
+        tokens.apply(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(320.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show(ui, &session, &mut state, &tokens);
+            },
+        );
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        fn walk(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Vec(parts) => parts.iter().for_each(|part| walk(part, texts)),
+                egui::Shape::Text(text) => texts.push(text.galley.text().to_string()),
+                _ => {}
+            }
+        }
+        for clipped in &out.shapes {
+            walk(&clipped.shape, &mut texts);
+        }
+        assert!(
+            !texts.iter().any(|text| text == "T" || text == "V"),
+            "the object badge is drawn, not lettered: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "customers"),
+            "the table rows painted"
+        );
+    }
+
     #[test]
     fn a_single_click_on_a_closed_connection_opens_it() {
         let mut session = Session::new();

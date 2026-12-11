@@ -18,7 +18,9 @@ pub use diagram::{
     forward_engineer, layout as layout_diagram, Diagram, DiagramDocument, DiagramEdge, DiagramNode,
 };
 pub use diff::{diff as diff_catalogs, Change, ChangeKind};
-pub use edit::{insert_bound, plan as plan_edits, plan_bound, plan_update, EditKind, RowEdit};
+pub use edit::{
+    insert_bound, plan as plan_edits, plan_bound, plan_update, EditKind, RowEdit, RowWrite,
+};
 
 use nook_core::{quote_qualified, sql_literal, Dialect, Value};
 use serde::{Deserialize, Serialize};

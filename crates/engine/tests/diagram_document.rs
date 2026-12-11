@@ -180,6 +180,100 @@ fn a_model_file_round_trips_the_positions_it_saved() {
 }
 
 #[test]
+fn a_saved_position_reaches_er_diagram_and_the_svg() {
+    let mut f = Fixture::new("placed");
+    let before = f.run("diagram.erDiagram", json!({}));
+    let users = before["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .position(|n| n["key"].as_str().unwrap_or_default().ends_with("users"))
+        .expect("a users box");
+    let key = before["nodes"][users]["key"]
+        .as_str()
+        .expect("a key")
+        .to_string();
+    let natural_x = before["nodes"][users]["x"].as_f64().expect("x");
+    assert_ne!(
+        natural_x, 400.0,
+        "the deterministic slot is not the moved one"
+    );
+
+    let mut positions = serde_json::Map::new();
+    positions.insert(key, json!([400.0, 250.0]));
+    f.run("diagram.manualLayout", json!({"positions": positions}));
+
+    // The canvas reads the store the drag writes, so reopening a diagram lands on the saved spot.
+    let after = f.run("diagram.erDiagram", json!({}));
+    let placed = &after["nodes"][users];
+    assert_eq!(placed["x"], 400.0);
+    assert_eq!(placed["y"], 250.0);
+    let w = after["nodes"][users]["w"].as_f64().expect("w");
+    assert!(
+        after["width"].as_f64().expect("width") >= 400.0 + w,
+        "the canvas grows to hold a box moved past the deterministic edge"
+    );
+
+    // The export is the picture, not a different arrangement of it.
+    let path = f.path("placed.svg");
+    f.run("diagram.exportSvg", json!({"path": path}));
+    let svg = std::fs::read_to_string(&path).expect("the svg exists");
+    assert!(svg.contains("x=\"400\" y=\"250\""), "{svg}");
+}
+
+#[test]
+fn pdf_export_writes_a_whole_file_with_matching_bytes() {
+    let mut f = Fixture::new("pdf");
+    let path = f.path("schema.pdf");
+    let answer = f.run("diagram.exportPdf", json!({"path": path}));
+    let bytes = std::fs::read(&path).expect("the pdf exists");
+    assert!(bytes.starts_with(b"%PDF-"), "not a PDF header");
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .expect("tail");
+    assert!(bytes[end.saturating_sub(4)..=end].ends_with(b"%%EOF"));
+    assert_eq!(answer["bytes"], bytes.len());
+    assert_eq!(answer["format"], "pdf");
+    assert_eq!(answer["tables"], 2);
+    assert_eq!(answer["relationships"], 1);
+}
+
+#[test]
+fn pdf_export_uses_the_default_path_when_none_is_given() {
+    let mut f = Fixture::new("pdf-default");
+    let answer = f.run("diagram.exportPdf", json!({}));
+    let path = answer["path"].as_str().expect("a path");
+    assert!(path.ends_with("diagrams/schema.pdf"), "{path}");
+    assert!(std::fs::metadata(path).is_ok());
+}
+
+#[test]
+fn pdf_export_refuses_a_connection_with_no_tables() {
+    let dir = std::env::temp_dir().join(format!("nook-pdf-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    std::env::set_var("NOOK_CONFIG_DIR", config_dir());
+    let cfg =
+        nook_core::ConnectionConfig::parse(&format!("sqlite:{}", dir.join("empty.db").display()))
+            .expect("a sqlite URI parses");
+    let mut session = Session::new();
+    session.conns.push(Conn::new(cfg));
+    let index = 0;
+    open_now(&mut session, index).expect("sqlite opens");
+    let err = session
+        .run(
+            "diagram.exportPdf",
+            json!({"path": dir.join("schema.pdf").to_string_lossy()}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no tables to draw"), "{err}");
+    assert!(!dir.join("schema.pdf").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn forward_engineering_puts_a_referenced_table_first() {
     let mut f = Fixture::new("forward");
     let model = f.run("diagram.reverseEngineer", json!({}))["model"].clone();

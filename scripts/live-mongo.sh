@@ -46,13 +46,17 @@ echo "== catalog =="
 $CLI tables "$URI" | head -10
 $CLI describe "$URI" nook_smoke | head -12
 
-echo "== dump and monitor refusals =="
-if ($CLI dump "$URI" --out "$TMPDIR/dump.sql" 2>&1 || true) | grep -qi "does not speak SQL\|unsupported\|not implemented\|no driver"; then
-  echo "dump refused as expected"
-else
-  echo "expected the dump refusal message" >&2
+echo "== dump and monitor =="
+$CLI dump "$URI" --out "$TMPDIR/dump.js"
+grep -q "insertMany" "$TMPDIR/dump.js" || {
+  echo "expected an insertMany dump" >&2
   exit 1
-fi
+}
+grep -q '\$oid' "$TMPDIR/dump.js" || {
+  echo "expected the _id to keep its ObjectId type" >&2
+  exit 1
+}
+echo "dump writes insertMany documents"
 if ($CLI monitor "$URI" --processes 2>&1 || true) | grep -qi "refused\|currentOp\|does not speak SQL\|unsupported"; then
   echo "monitor refused as expected"
 else

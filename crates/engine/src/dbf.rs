@@ -10,6 +10,7 @@
 //! it is a different parser.
 
 use std::io::BufRead;
+use std::path::Path;
 
 use nook_core::{Error, Result};
 
@@ -259,6 +260,136 @@ fn text(cell: &[u8]) -> String {
         Ok(s) => s.to_string(),
         Err(_) => trimmed.iter().map(|b| *b as char).collect(),
     }
+}
+
+/// Write dBASE III character fields: every column is `C`, as wide as its longest value in bytes.
+///
+/// dBASE stores widths in one byte, so a value that cannot fit is refused before anything is
+/// written — truncating it would turn an export into silent data loss.
+/// `ponytail:` every field is written as `C` and memo fields are not written at all, so a numeric
+/// or date column keeps its meaning only by its text; upgrade by inferring `N`/`D`/`L` per column
+/// when a reader outside this repository has to sort or sum the file.
+pub fn write(path: &Path, columns: &[String], rows: &[Vec<String>]) -> Result<usize> {
+    if columns.is_empty() || columns.len() > 2040 {
+        return Err(Error::config(format!(
+            "a DBF needs 1 to 2040 columns, got {}",
+            columns.len()
+        )));
+    }
+    let names = field_names(columns);
+    let mut widths = vec![1usize; columns.len()];
+    for (row_index, row) in rows.iter().enumerate() {
+        if row.len() != columns.len() {
+            return Err(Error::config(format!(
+                "row {row_index} has {} cells, expected {}",
+                row.len(),
+                columns.len()
+            )));
+        }
+        for (column_index, value) in row.iter().enumerate() {
+            let len = value.len();
+            if len > 254 {
+                return Err(Error::config(format!(
+                    "row {row_index} column {} ({}): {len} bytes exceeds the 254-byte DBF limit",
+                    columns[column_index], names[column_index]
+                )));
+            }
+            widths[column_index] = widths[column_index].max(len);
+        }
+    }
+    let record_length = 1 + widths.iter().sum::<usize>();
+    if record_length > u16::MAX as usize {
+        return Err(Error::config(format!(
+            "record length {record_length} exceeds the 65535-byte DBF limit"
+        )));
+    }
+    let header_length = 32 + columns.len() * 32 + 1;
+    let mut out = Vec::with_capacity(header_length + rows.len() * record_length + 1);
+    out.push(0x03);
+    out.extend_from_slice(&today());
+    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(header_length as u16).to_le_bytes());
+    out.extend_from_slice(&(record_length as u16).to_le_bytes());
+    out.extend_from_slice(&[0u8; 20]);
+    for (name, width) in names.iter().zip(&widths) {
+        let mut slot = [0u8; 32];
+        slot[..name.len()].copy_from_slice(name.as_bytes());
+        slot[11] = b'C';
+        slot[16] = *width as u8;
+        out.extend_from_slice(&slot);
+    }
+    out.push(0x0D);
+    for row in rows {
+        out.push(0x20);
+        for (value, width) in row.iter().zip(&widths) {
+            out.extend_from_slice(value.as_bytes());
+            out.resize(out.len() + width - value.len(), b' ');
+        }
+    }
+    out.push(0x1A);
+    std::fs::write(path, &out).map_err(|e| Error::io(format!("write {}: {e}", path.display())))?;
+    Ok(rows.len())
+}
+
+/// The DBF header's last-updated date as `[year - 1900, month, day]`. The standard library has no
+/// calendar, so this is Howard Hinnant's civil-from-days over the Unix day count.
+fn today() -> [u8; 3] {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    [(year - 1900).rem_euclid(256) as u8, month as u8, day as u8]
+}
+
+/// Field names are uppercased ASCII with `_` for every other byte, capped at 10 bytes.
+fn field_names(columns: &[String]) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::with_capacity(columns.len());
+    for (index, column) in columns.iter().enumerate() {
+        let mut base: Vec<u8> = column
+            .as_bytes()
+            .iter()
+            .take(10)
+            .map(|b| {
+                if b.is_ascii_alphanumeric() || *b == b'_' {
+                    b.to_ascii_uppercase()
+                } else {
+                    b'_'
+                }
+            })
+            .collect();
+        if base.is_empty() {
+            base.push(b'F');
+        }
+        let candidate = String::from_utf8_lossy(&base).into_owned();
+        if !seen.iter().any(|n| n == &candidate) {
+            seen.push(candidate);
+            continue;
+        }
+        // Leave room for the suffix so the final name still fits the 10-byte slot.
+        let stem_len = base.len().min(10 - 3);
+        let mut suffix = index + 1;
+        loop {
+            let suffix_text = suffix.to_string();
+            let mut name = base[..stem_len].to_vec();
+            name.extend_from_slice(suffix_text.as_bytes());
+            name.truncate(10);
+            let candidate = String::from_utf8_lossy(&name).into_owned();
+            if !seen.iter().any(|n| n == &candidate) {
+                seen.push(candidate);
+                break;
+            }
+            suffix += 1;
+        }
+    }
+    seen
 }
 
 #[cfg(test)]

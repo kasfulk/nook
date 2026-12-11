@@ -56,6 +56,46 @@ pub trait Driver: Send {
         run_script_per_statement(self, sql, limit)
     }
 
+    /// Apply grid edits as native commands, returning how many rows each write touched.
+    ///
+    /// This is the non-SQL twin of `run_prepared`: Redis and MongoDB have no statement to prepare,
+    /// so a write is a command (`HSET`, `DEL`, `updateOne`, …). A driver that speaks SQL leaves
+    /// this default alone; the engine only routes here when `dialect()` is `None`. A write that
+    /// touches nothing must report `0` rather than succeed, which is what keeps a key that moved
+    /// under the tab from becoming a silent no-op.
+    fn apply_rows(&mut self, plan: &[nook_model::RowWrite]) -> Result<Vec<u64>> {
+        let _ = plan;
+        Err(Error::unsupported(
+            "this driver writes with SQL; apply the edit as a statement instead",
+        ))
+    }
+
+    /// The command each write would run, one line each, for the grid's pending-changes list — the
+    /// non-SQL counterpart of the statement `plan_edits` shows. The default names the write without
+    /// claiming a syntax it does not know.
+    fn preview_rows(&self, plan: &[nook_model::RowWrite]) -> Vec<String> {
+        plan.iter()
+            .map(|w| {
+                let verb = match w {
+                    nook_model::RowWrite::Set { .. } => "set",
+                    nook_model::RowWrite::Insert { .. } => "insert",
+                    nook_model::RowWrite::Delete { .. } => "delete",
+                };
+                format!("{verb} {} {}", w.table(), w.key_label())
+            })
+            .collect()
+    }
+
+    /// A replayable script of one table's rows: RESP commands for Redis, `insertMany` documents for
+    /// MongoDB. Built from the engine's own values, never from the grid's rendered cells, so a typed
+    /// `_id` or a nested document survives the round trip.
+    fn dump_rows(&mut self, _schema: Option<&str>, table: &str) -> Result<String> {
+        Err(Error::unsupported(format!(
+            "{} cannot dump '{table}' as commands",
+            self.kind().label()
+        )))
+    }
+
     fn catalog(&mut self) -> Result<Catalog>;
 
     /// The server's own id for this session, for a cancellation issued from another connection.

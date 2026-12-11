@@ -1,4 +1,4 @@
-//! ER diagram commands: layout for the canvas, and SVG export for sharing.
+//! ER diagram commands: layout for the canvas, SVG and PDF export for sharing.
 
 use nook_core::{Error, Result};
 use serde_json::json;
@@ -17,6 +17,13 @@ pub fn commands() -> Vec<CommandSpec> {
             export_svg,
         )
         .params(r#"{"path":"~/diagrams/schema.svg","schema":"public"}"#),
+        CommandSpec::new(
+            "diagram.exportPdf",
+            "Export the diagram as PDF",
+            "Modeler",
+            export_pdf,
+        )
+        .params(r#"{"path":"~/diagrams/schema.pdf","schema":"public"}"#),
         CommandSpec::new(
             "diagram.reverseEngineer",
             "Catalog to model",
@@ -52,11 +59,49 @@ pub fn commands() -> Vec<CommandSpec> {
     ]
 }
 
+/// The laid-out diagram with the person's own box positions put back. Every reader of the canvas —
+/// the tab, the SVG export — goes through here, so a moved box looks the same wherever it is drawn.
+fn placed_diagram(
+    session: &mut crate::Session,
+    index: usize,
+    schema: Option<&str>,
+) -> Result<nook_model::Diagram> {
+    let conn = session
+        .conns
+        .get(index)
+        .map(|c| c.cfg.id.clone())
+        .unwrap_or_default();
+    let mut diagram = nook_model::layout_diagram(session.catalog_of(index)?, schema);
+    if let Some(saved) = crate::store::load_ui_state(&layout_key(&conn, schema))? {
+        if let Ok(overrides) =
+            serde_json::from_str::<std::collections::BTreeMap<String, [f32; 2]>>(&saved)
+        {
+            for node in &mut diagram.nodes {
+                if let Some([x, y]) = overrides.get(&node.key) {
+                    node.x = *x;
+                    node.y = *y;
+                }
+            }
+        }
+    }
+    // A box dragged past the deterministic edge still has to fit the canvas.
+    diagram.width = diagram
+        .nodes
+        .iter()
+        .map(|n| n.x + n.w + 12.0)
+        .fold(0.0, f32::max);
+    diagram.height = diagram
+        .nodes
+        .iter()
+        .map(|n| n.y + n.h + 12.0)
+        .fold(0.0, f32::max);
+    Ok(diagram)
+}
+
 fn er_diagram(session: &mut crate::Session, p: &crate::Params) -> Result<serde_json::Value> {
     let index = session.resolve_conn(p)?;
     let schema = p.str_opt("schema");
-    let catalog = session.catalog_of(index)?;
-    let diagram = nook_model::layout_diagram(catalog, schema.as_deref());
+    let diagram = placed_diagram(session, index, schema.as_deref())?;
     Ok(json!({
         "nodes": diagram.nodes.iter().map(|n| json!({
             "key": n.key, "schema": n.schema, "table": n.table,
@@ -75,10 +120,10 @@ fn export_svg(session: &mut crate::Session, p: &crate::Params) -> Result<serde_j
     let index = session.resolve_conn(p)?;
     let schema = p.str_opt("schema");
     let (diagram, title) = {
-        let catalog = session.catalog_of(index)?;
         let title = format!(
             "{}{}",
-            catalog
+            session
+                .catalog_of(index)?
                 .database
                 .clone()
                 .unwrap_or_else(|| "database".into()),
@@ -87,10 +132,7 @@ fn export_svg(session: &mut crate::Session, p: &crate::Params) -> Result<serde_j
                 .map(|s| format!(" · {s}"))
                 .unwrap_or_default()
         );
-        (
-            nook_model::layout_diagram(catalog, schema.as_deref()),
-            title,
-        )
+        (placed_diagram(session, index, schema.as_deref())?, title)
     };
     if diagram.nodes.is_empty() {
         return Err(Error::not_found("this connection has no tables to draw"));
@@ -115,6 +157,49 @@ fn export_svg(session: &mut crate::Session, p: &crate::Params) -> Result<serde_j
         "bytes": svg.len(),
         "tables": diagram.nodes.len(),
         "relationships": diagram.edges.len(),
+    }))
+}
+
+fn export_pdf(session: &mut crate::Session, p: &crate::Params) -> Result<serde_json::Value> {
+    let index = session.resolve_conn(p)?;
+    let schema = p.str_opt("schema");
+    let title = format!(
+        "{}{}",
+        session
+            .catalog_of(index)?
+            .database
+            .clone()
+            .unwrap_or_else(|| "database".into()),
+        schema
+            .as_deref()
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default()
+    );
+    let diagram = placed_diagram(session, index, schema.as_deref())?;
+    if diagram.nodes.is_empty() {
+        return Err(Error::not_found("this connection has no tables to draw"));
+    }
+    let pdf = to_pdf(&diagram, &title)?;
+    let path = crate::cmd::grid::expand(
+        &p.str_opt("path")
+            .unwrap_or_else(|| "diagrams/schema.pdf".into()),
+        &session.home,
+    );
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Error::io(format!("create {}: {e}", parent.display())))?;
+    }
+    std::fs::write(&path, &pdf).map_err(|e| Error::io(format!("write {}: {e}", path.display())))?;
+    session.log(
+        crate::Level::Success,
+        format!("diagram written: {}", path.display()),
+    );
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "bytes": pdf.len(),
+        "tables": diagram.nodes.len(),
+        "relationships": diagram.edges.len(),
+        "format": "pdf",
     }))
 }
 
@@ -155,6 +240,257 @@ fn table_card(session: &mut crate::Session, p: &crate::Params) -> Result<serde_j
         })).collect::<Vec<_>>(),
         "referenced_by": referenced_by,
     }))
+}
+
+/// One A4 landscape page: the SVG's content, flipped into PDF's bottom-left origin and scaled
+/// uniformly into the margin. Built-in Helvetica is Latin-1 only, so other labels are refused.
+/// `ponytail:` one A4 landscape page, uniformly scaled to fit; upgrade by tiling the diagram across
+/// pages when a schema is large enough that the fitted labels stop being readable.
+pub fn to_pdf(diagram: &nook_model::Diagram, title: &str) -> Result<Vec<u8>> {
+    use printpdf::{
+        BuiltinFont, Color, Line, LinePoint, LineShaper, Mm, Op, PaintMode, PdfDocument,
+        PdfFontHandle, PdfPage, PdfSaveOptions, Point, Polygon, PolygonRing, Pt, Rect, Rgb,
+        TextItem, WindingOrder,
+    };
+
+    const PAGE_W: f32 = 842.0;
+    const PAGE_H: f32 = 595.0;
+    const MARGIN: f32 = 20.0;
+    const HEADER: f32 = 24.0;
+    const ROW: f32 = 18.0;
+    const FLOOR: f32 = 5.0;
+    /// The title band above the scaled diagram: the SVG puts its title inside the canvas, but in a
+    /// page the boxes start at the top edge, so the title would land on top of the first row.
+    const TITLE: f32 = 18.0;
+    let ink = |r, g, b| Color::Rgb(Rgb::new(r, g, b, None));
+    let font = BuiltinFont::Helvetica
+        .get_parsed_font()
+        .ok_or_else(|| Error::config("the PDF export has no built-in Helvetica"))?;
+    let bold = BuiltinFont::HelveticaBold
+        .get_parsed_font()
+        .ok_or_else(|| Error::config("the PDF export has no built-in Helvetica Bold"))?;
+    let (shaper, bold_shaper) = (LineShaper::new(&font), LineShaper::new(&bold));
+
+    let mut labels: Vec<(String, &str)> = vec![(title.to_string(), title)];
+    for node in &diagram.nodes {
+        labels.push((node.table.clone(), &node.table));
+        for column in &node.columns {
+            labels.push((
+                if node.primary_key.iter().any(|k| k == column) {
+                    format!("{column} (PK)")
+                } else {
+                    column.clone()
+                },
+                &node.table,
+            ));
+        }
+    }
+    for (label, table) in &labels {
+        if label.chars().any(|c| c > '\u{00ff}') {
+            return Err(Error::config(format!(
+                "the PDF export needs Latin-1 text; table '{table}' has a label outside it — export SVG instead"
+            )));
+        }
+    }
+
+    let canvas_w = diagram.width.max(320.0) + 20.0;
+    let canvas_h = diagram.height.max(120.0) + 20.0;
+    let scale = ((PAGE_W - 2.0 * MARGIN) / canvas_w)
+        .min((PAGE_H - 2.0 * MARGIN - TITLE) / canvas_h)
+        .min(1.0);
+    let x = |model: f32| MARGIN + model * scale;
+    let y = |model: f32| PAGE_H - MARGIN - TITLE - model * scale;
+    let width = |model: f32| model * scale;
+    let mut ops = Vec::new();
+
+    let text =
+        |ops: &mut Vec<Op>, px: f32, py: f32, label: &str, size: f32, max_w: f32, bold: bool| {
+            let shaper = if bold { &bold_shaper } else { &shaper };
+            let font = if bold {
+                PdfFontHandle::Builtin(BuiltinFont::HelveticaBold)
+            } else {
+                PdfFontHandle::Builtin(BuiltinFont::Helvetica)
+            };
+            let measured = |s: f32| {
+                shaper
+                    .shape(label, Pt(s))
+                    .map_or(label.chars().count() as f32 * s * 0.6, |l| l.width.0)
+            };
+            let mut size = size;
+            while size > FLOOR && measured(size) > max_w {
+                size -= 0.5;
+            }
+            ops.push(Op::StartTextSection);
+            ops.push(Op::SetTextCursor {
+                pos: Point {
+                    x: Pt(px),
+                    y: Pt(py),
+                },
+            });
+            ops.push(Op::SetFont {
+                font,
+                size: Pt(size),
+            });
+            ops.push(Op::ShowText {
+                items: vec![TextItem::Text(label.to_string())],
+            });
+            ops.push(Op::EndTextSection);
+        };
+    let rect = |x0: f32, y0: f32, w: f32, h: f32, fill: Color, stroke: Option<Color>| {
+        let mut r = Rect::from_xywh(Pt(x0), Pt(y0), Pt(w), Pt(h));
+        r.mode = Some(if stroke.is_some() {
+            PaintMode::FillStroke
+        } else {
+            PaintMode::Fill
+        });
+        r.winding_order = Some(WindingOrder::NonZero);
+        let mut out = vec![Op::SetFillColor { col: fill }];
+        if let Some(col) = stroke {
+            out.push(Op::SetOutlineColor { col });
+            out.push(Op::SetOutlineThickness { pt: Pt(0.5) });
+        }
+        out.push(Op::DrawRectangle { rectangle: r });
+        out
+    };
+
+    // The SVG paints a dark canvas, and every label is chosen against it; a white page would make
+    // the near-white text invisible. One rect keeps the PDF looking like the diagram it came from.
+    ops.extend(rect(
+        0.0,
+        0.0,
+        PAGE_W,
+        PAGE_H,
+        ink(0.067, 0.082, 0.110),
+        None,
+    ));
+
+    // The SVG's title colour (#c8d3e0), so the two exports agree on how the page reads.
+    ops.push(Op::SetFillColor {
+        col: ink(0.784, 0.827, 0.878),
+    });
+    text(
+        &mut ops,
+        MARGIN,
+        PAGE_H - MARGIN - 5.0,
+        title,
+        11.0,
+        PAGE_W - 2.0 * MARGIN,
+        true,
+    );
+
+    ops.push(Op::SetOutlineColor {
+        col: ink(0.31, 0.49, 1.0),
+    });
+    ops.push(Op::SetOutlineThickness {
+        pt: Pt(1.5 * scale),
+    });
+    let point = |px: f32, py: f32| LinePoint {
+        p: Point {
+            x: Pt(px),
+            y: Pt(py),
+        },
+        bezier: false,
+    };
+    for edge in &diagram.edges {
+        let (Some(from), Some(to)) = (diagram.nodes.get(edge.from), diagram.nodes.get(edge.to))
+        else {
+            continue;
+        };
+        let (x1, x2) = (x(from.x + from.w), x(to.x));
+        let y1 = y(from.y + HEADER + ROW * 0.6);
+        let y2 = y(to.y + HEADER + ROW * 0.6);
+        let mid = (x1 + x2) / 2.0;
+        let control = |px, py| LinePoint {
+            p: Point {
+                x: Pt(px),
+                y: Pt(py),
+            },
+            bezier: true,
+        };
+        ops.push(Op::DrawLine {
+            line: Line {
+                points: vec![
+                    point(x1, y1),
+                    control(mid, y1),
+                    control(mid, y2),
+                    point(x2, y2),
+                ],
+                is_closed: false,
+            },
+        });
+        ops.push(Op::SetFillColor {
+            col: ink(0.31, 0.49, 1.0),
+        });
+        let arrow = width(6.0);
+        ops.push(Op::DrawPolygon {
+            polygon: Polygon {
+                rings: vec![PolygonRing {
+                    points: vec![
+                        point(x2 - arrow, y2 + arrow / 2.0),
+                        point(x2, y2),
+                        point(x2 - arrow, y2 - arrow / 2.0),
+                    ],
+                }],
+                mode: PaintMode::Fill,
+                winding_order: WindingOrder::NonZero,
+            },
+        });
+    }
+
+    for node in &diagram.nodes {
+        ops.extend(rect(
+            x(node.x),
+            y(node.y + node.h),
+            width(node.w),
+            width(node.h),
+            ink(0.10, 0.13, 0.19),
+            Some(ink(0.20, 0.25, 0.35)),
+        ));
+        ops.extend(rect(
+            x(node.x),
+            y(node.y + HEADER),
+            width(node.w),
+            width(HEADER),
+            ink(0.14, 0.19, 0.29),
+            None,
+        ));
+        ops.push(Op::SetFillColor {
+            col: ink(0.90, 0.93, 0.99),
+        });
+        text(
+            &mut ops,
+            x(node.x + 8.0),
+            y(node.y + 16.0),
+            &node.table,
+            12.0 * scale,
+            width(node.w - 16.0),
+            true,
+        );
+        ops.push(Op::SetFillColor {
+            col: ink(0.62, 0.69, 0.78),
+        });
+        for (i, column) in node.columns.iter().enumerate() {
+            let label = if node.primary_key.iter().any(|k| k == column) {
+                format!("{column} (PK)")
+            } else {
+                column.clone()
+            };
+            text(
+                &mut ops,
+                x(node.x + 8.0),
+                y(node.y + HEADER + ROW * (i as f32 + 0.8)),
+                &label,
+                11.0 * scale,
+                width(node.w - 16.0),
+                false,
+            );
+        }
+    }
+    let page = PdfPage::new(Mm(297.0), Mm(210.0), ops);
+    let mut warnings = Vec::new();
+    Ok(PdfDocument::new(title)
+        .with_pages(vec![page])
+        .save(&PdfSaveOptions::default(), &mut warnings))
 }
 
 /// Deterministic SVG: no fonts beyond the generic families, no scripts, no external references.
@@ -494,10 +830,35 @@ mod tests {
     }
 
     #[test]
+    fn pdf_of_a_diagram_has_a_header_and_a_trailer() {
+        let diagram = nook_model::layout_diagram(&catalog(), None);
+        let bytes = to_pdf(&diagram, "shop · main").expect("a PDF");
+        assert!(bytes.starts_with(b"%PDF-"));
+        let end = bytes
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .expect("tail");
+        assert!(bytes[end.saturating_sub(4)..=end].ends_with(b"%%EOF"));
+    }
+
+    #[test]
+    fn pdf_refuses_a_label_outside_latin1() {
+        let mut catalog = catalog();
+        if let Some(table) = catalog.schemas[0].tables.first_mut() {
+            table.name = "clients_日本".into();
+        }
+        let diagram = nook_model::layout_diagram(&catalog, None);
+        let err = to_pdf(&diagram, "shop").unwrap_err().to_string();
+        assert!(err.contains("clients_日本"), "{err}");
+        assert!(err.contains("Latin-1"), "{err}");
+    }
+
+    #[test]
     fn diagram_commands_need_a_catalog() {
         let mut session = crate::Session::new();
         assert!(er_diagram(&mut session, &crate::Params::none()).is_err());
         assert!(export_svg(&mut session, &crate::Params::none()).is_err());
+        assert!(export_pdf(&mut session, &crate::Params::none()).is_err());
         assert!(table_card(&mut session, &crate::Params::none()).is_err());
     }
 }

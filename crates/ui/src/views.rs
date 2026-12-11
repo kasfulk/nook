@@ -4,12 +4,12 @@
 
 use egui::{Align2, Color32, CornerRadius, RichText, Sense, Stroke, Vec2};
 use nook_core::Value as Cell;
-use nook_engine::{Level, Session, TabKind};
+use nook_engine::{Level, Session, TabKind, TableRef};
 
-use crate::app::UiState;
+use crate::app::{ObjectEditor, ObjectKind, UiState};
 use crate::strings::tr;
 use crate::table::{self, TableColumn, TableView};
-use crate::theme::{self as design, Tokens};
+use crate::theme::{self as design, Mark, Tokens};
 
 /// serde_json in, the one cell type out.
 fn cell(value: &serde_json::Value) -> Cell {
@@ -148,6 +148,8 @@ pub fn design(
     }
     let table_key = table_def.key();
     prefill.push(("table", &table_key));
+    // The object editor needs the index, and the toolbar closure cannot borrow `session` for it.
+    let tab_conn = session.tabs[tab_index].conn;
 
     let toolbar = design::band(ui, tokens, |ui| {
         ui.set_min_height(design::TOOLBAR_H);
@@ -170,41 +172,124 @@ pub fn design(
                 design::chip(ui, tokens, &format!("~{rows} rows"), tokens.text_faint);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if design::ghost_button(ui, tokens, "DDL", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "DDL",
+                    Some(Mark::Glyph(crate::icons::Glyph::FileCode)),
+                    true,
+                )
+                .clicked()
+                {
                     show_ddl = true;
                 }
-                if design::ghost_button(ui, tokens, "ER diagram", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "ER diagram",
+                    Some(Mark::Glyph(crate::icons::Glyph::GitFork)),
+                    true,
+                )
+                .clicked()
+                {
                     er_diagram = true;
                 }
                 design::divider(ui, tokens);
-                let mut trigger_prefill = prefill.clone();
-                trigger_prefill.push(("action", "create"));
-                let mut function_prefill = prefill.clone();
-                function_prefill.push(("action", "create"));
-                let mut sequence_prefill = prefill.clone();
-                sequence_prefill.push(("action", "create"));
-                if design::ghost_button(ui, tokens, "+ Trigger", true).clicked() {
-                    state.open_command_with("schema.triggerEditor", &trigger_prefill);
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "+ Trigger",
+                    Some(Mark::Glyph(crate::icons::Glyph::Zap)),
+                    true,
+                )
+                .clicked()
+                {
+                    if let Some(conn) = tab_conn {
+                        state.object_editor = Some(ObjectEditor::new(
+                            conn,
+                            ObjectKind::Trigger,
+                            TableRef::parse(&table_key),
+                        ));
+                    }
                 }
-                if design::ghost_button(ui, tokens, "+ Function", true).clicked() {
-                    state.open_command_with("schema.functionEditor", &function_prefill);
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "+ Function",
+                    Some(Mark::Glyph(crate::icons::Glyph::Sigma)),
+                    true,
+                )
+                .clicked()
+                {
+                    if let Some(conn) = tab_conn {
+                        state.object_editor = Some(ObjectEditor::new(
+                            conn,
+                            ObjectKind::Routine,
+                            TableRef::parse(&table_key),
+                        ));
+                    }
                 }
-                if design::ghost_button(ui, tokens, "+ Sequence", true).clicked() {
-                    state.open_command_with("schema.sequenceEditor", &sequence_prefill);
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "+ Sequence",
+                    Some(Mark::Glyph(crate::icons::Glyph::Hash)),
+                    true,
+                )
+                .clicked()
+                {
+                    if let Some(conn) = tab_conn {
+                        state.object_editor = Some(ObjectEditor::new(
+                            conn,
+                            ObjectKind::Sequence,
+                            TableRef::parse(&table_key),
+                        ));
+                    }
                 }
-                if design::ghost_button(ui, tokens, "+ Foreign key", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "+ Foreign key",
+                    Some(Mark::Glyph(crate::icons::Glyph::Link)),
+                    true,
+                )
+                .clicked()
+                {
                     state.open_command_with("schema.addForeignKey", &prefill);
                 }
-                if design::ghost_button(ui, tokens, "+ Index", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "+ Index",
+                    Some(Mark::Glyph(crate::icons::Glyph::ListOrdered)),
+                    true,
+                )
+                .clicked()
+                {
                     state.open_command_with("schema.createIndex", &prefill);
                 }
                 // A table without a key cannot be edited in the grid; this is the way out.
                 if table_def.primary_key().is_empty()
-                    && design::primary_button(ui, tokens, "Set primary key", true).clicked()
+                    && design::primary_button(
+                        ui,
+                        tokens,
+                        "Set primary key",
+                        Some(Mark::Glyph(crate::icons::Glyph::KeyRound)),
+                        true,
+                    )
+                    .clicked()
                 {
                     state.open_command_with("schema.setPrimaryKey", &prefill);
                 }
-                if design::primary_button(ui, tokens, "+ Column", true).clicked() {
+                if design::primary_button(
+                    ui,
+                    tokens,
+                    "+ Column",
+                    Some(Mark::Glyph(crate::icons::Glyph::RectangleVertical)),
+                    true,
+                )
+                .clicked()
+                {
                     state.open_command_with("schema.addColumn", &prefill);
                 }
             });
@@ -246,10 +331,9 @@ pub fn design(
         .show(ui, |ui| {
             design::section(
                 ui,
-                tokens,
+                tokens,Some(crate::icons::Glyph::RectangleVertical),
                 "Columns",
-                Some("right-click a column to rename it, change its type, nullability, default — or drop it"),
-            );
+                Some("right-click a column to rename it, change its type, nullability, default — or drop it"));
             ui.add_space(4.0);
             let column_specs = specs(
                 &["name", "type", "nullable", "default", "key", "comment"],
@@ -329,7 +413,7 @@ pub fn design(
 
             if !table_def.indexes.is_empty() {
                 ui.add_space(12.0);
-                design::section(ui, tokens, "Indexes", None);
+                design::section(ui, tokens, Some(crate::icons::Glyph::ListOrdered) , "Indexes", None);
                 ui.add_space(4.0);
                 for index in &table_def.indexes {
                     let card = design::card_frame(tokens);
@@ -364,7 +448,7 @@ pub fn design(
 
             if !table_def.foreign_keys.is_empty() {
                 ui.add_space(12.0);
-                design::section(ui, tokens, "Foreign keys", None);
+                design::section(ui, tokens, Some(crate::icons::Glyph::Link) , "Foreign keys", None);
                 ui.add_space(4.0);
                 for fk in &table_def.foreign_keys {
                     let card = design::card_frame(tokens);
@@ -406,10 +490,9 @@ pub fn design(
             ui.add_space(12.0);
             design::section(
                 ui,
-                tokens,
+                tokens,Some(crate::icons::Glyph::FileCode),
                 "DDL",
-                Some("what the server would run to rebuild this table"),
-            );
+                Some("what the server would run to rebuild this table"));
             ui.add_space(4.0);
             if let Some(serde_json::Value::String(ddl)) =
                 session.tabs[tab_index].payload.get_mut("ddl")
@@ -448,6 +531,7 @@ pub fn diagram(
     let payload = session.tabs[tab_index].payload.get("diagram").cloned();
     let mut reload = false;
     let mut export = false;
+    let mut export_pdf = false;
     let toolbar = design::band(ui, tokens, |ui| {
         ui.set_min_height(design::TOOLBAR_H);
         ui.horizontal_centered(|ui| {
@@ -479,13 +563,48 @@ pub fn diagram(
                 tokens.text_faint,
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if design::ghost_button(ui, tokens, "Export SVG", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Export PDF",
+                    Some(Mark::Glyph(crate::icons::Glyph::Export)),
+                    true,
+                )
+                .clicked()
+                {
+                    export_pdf = true;
+                }
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Export SVG",
+                    Some(Mark::Glyph(crate::icons::Glyph::Export)),
+                    true,
+                )
+                .clicked()
+                {
                     export = true;
                 }
-                if design::ghost_button(ui, tokens, "Reload", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Reload",
+                    Some(Mark::Glyph(crate::icons::Glyph::Refresh)),
+                    true,
+                )
+                .clicked()
+                {
                     reload = true;
                 }
-                if design::ghost_button(ui, tokens, "Reset view", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Reset view",
+                    Some(Mark::Glyph(crate::icons::Glyph::RotateCcw)),
+                    true,
+                )
+                .clicked()
+                {
                     state.diagram_offset = egui::vec2(0.0, 0.0);
                     state.diagram_zoom = 1.0;
                 }
@@ -502,6 +621,25 @@ pub fn diagram(
     if reload {
         if let Some(conn) = session.tabs[tab_index].conn {
             state.request_diagram(session, conn);
+        }
+    }
+    if export_pdf {
+        if let Some(conn) = session.tabs[tab_index].conn {
+            let path = state.pick_save_path_filtered(
+                "Save diagram as PDF",
+                "diagram.pdf",
+                Some(("PDF", "pdf")),
+            );
+            if let Some(path) = path {
+                let params = serde_json::json!({"conn": session.conns[conn].cfg.id, "path": path});
+                match session.run("diagram.exportPdf", params) {
+                    Ok(value) => session.log(
+                        Level::Success,
+                        format!("wrote {}", value["path"].as_str().unwrap_or("")),
+                    ),
+                    Err(e) => session.log(Level::Error, e.to_string()),
+                }
+            }
         }
     }
     if export {
@@ -1442,7 +1580,15 @@ pub fn monitor(
                 });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if design::ghost_button(ui, tokens, tr("Refresh"), true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    tr("Refresh"),
+                    Some(Mark::Glyph(crate::icons::Glyph::Refresh)),
+                    true,
+                )
+                .clicked()
+                {
                     if let Some(index) = conn {
                         state.request_monitor(session, index, &kind);
                     }
@@ -1666,6 +1812,7 @@ pub fn monitor(
             design::section(
                 ui,
                 tokens,
+                Some(crate::icons::Glyph::Table),
                 "Largest tables",
                 Some("bar length is relative size"),
             );
@@ -1749,10 +1896,18 @@ pub fn jobs(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState, token
                 tokens.ok,
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if design::primary_button(ui, tokens, "+ New job", true).clicked() {
+                if design::primary_button(
+                    ui,
+                    tokens,
+                    "+ New job",
+                    Some(Mark::Glyph(crate::icons::Glyph::Jobs)),
+                    true,
+                )
+                .clicked()
+                {
                     open_new = true;
                 }
-                if design::ghost_button(ui, tokens, "Run due now", true)
+                if design::ghost_button(ui, tokens, "Run due now", Some(Mark::Play), true)
                     .on_hover_text("The app already does this every 30 seconds")
                     .clicked()
                 {
@@ -1822,20 +1977,19 @@ pub fn jobs(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState, token
                         design::chip(ui, tokens, job.kind.label(), tokens.info);
                         design::chip(ui, tokens, &job.schedule.describe(), tokens.text_dim);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if design::ghost_button(ui, tokens, tr("Delete"), true).clicked() {
+                            if design::ghost_button(ui, tokens, tr("Delete"), Some(Mark::Glyph(crate::icons::Glyph::Trash)) , true).clicked() {
                                 delete = Some(job.id.clone());
                             }
                             if design::ghost_button(
                                 ui,
                                 tokens,
-                                if job.enabled { "Disable" } else { "Enable" },
-                                true,
-                            )
+                                if job.enabled { "Disable" } else { "Enable" },None,
+                                true)
                             .clicked()
                             {
                                 toggle = Some((job.id.clone(), !job.enabled));
                             }
-                            if design::ghost_button(ui, tokens, "Run now", true).clicked() {
+                            if design::ghost_button(ui, tokens, "Run now", Some(Mark::Play) , true).clicked() {
                                 run = Some(job.id.clone());
                             }
                         });
@@ -1870,7 +2024,7 @@ pub fn jobs(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState, token
             }
 
             ui.add_space(8.0);
-            design::section(ui, tokens, "Recent runs", None);
+            design::section(ui, tokens, Some(crate::icons::Glyph::Jobs) , "Recent runs", None);
             ui.add_space(4.0);
             for entry in session.jobs.recent_log(None, 50) {
                 ui.horizontal(|ui| {
@@ -1985,10 +2139,26 @@ pub fn transfer(
                     .color(tokens.text_faint),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if design::ghost_button(ui, tokens, "Compare structures", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Compare structures",
+                    Some(Mark::Glyph(crate::icons::Glyph::GitCompare)),
+                    true,
+                )
+                .clicked()
+                {
                     action = Some("diff.structure");
                 }
-                if design::ghost_button(ui, tokens, "Compare data", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Compare data",
+                    Some(Mark::Glyph(crate::icons::Glyph::GitCompare)),
+                    true,
+                )
+                .clicked()
+                {
                     action = Some("sync.data");
                 }
             });
@@ -2042,13 +2212,37 @@ pub fn transfer(
             ui.checkbox(&mut create, "Create missing tables");
             ui.checkbox(&mut truncate, "Empty the target first");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if design::primary_button(ui, tokens, "Transfer", true).clicked() {
+                if design::primary_button(
+                    ui,
+                    tokens,
+                    "Transfer",
+                    Some(Mark::Glyph(crate::icons::Glyph::ArrowLeftRight)),
+                    true,
+                )
+                .clicked()
+                {
                     action = Some("transfer.data");
                 }
-                if design::ghost_button(ui, tokens, "Preview", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Preview",
+                    Some(Mark::Glyph(crate::icons::Glyph::Eye)),
+                    true,
+                )
+                .clicked()
+                {
                     action = Some("transfer.preview");
                 }
-                if design::ghost_button(ui, tokens, "Sync structures", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Sync structures",
+                    Some(Mark::Glyph(crate::icons::Glyph::RefreshCw)),
+                    true,
+                )
+                .clicked()
+                {
                     action = Some("sync.structure");
                 }
             });
@@ -2069,7 +2263,15 @@ pub fn transfer(
                     .color(tokens.text_faint),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if design::ghost_button(ui, tokens, "Time a page", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Time a page",
+                    Some(Mark::Glyph(crate::icons::Glyph::Timer)),
+                    true,
+                )
+                .clicked()
+                {
                     action = Some("transfer.speedTest");
                 }
             });
@@ -2089,7 +2291,7 @@ pub fn transfer(
                         .desired_width(180.0)
                         .hint_text("target"),
                 );
-                if design::ghost_button(ui, tokens, "×", true).clicked() {
+                if design::ghost_button(ui, tokens, "×", None, true).clicked() {
                     remove = Some(i);
                 }
             });
@@ -2098,7 +2300,15 @@ pub fn transfer(
             mapping.remove(i);
         }
         ui.horizontal(|ui| {
-            if design::ghost_button(ui, tokens, "Add a pair", true).clicked() {
+            if design::ghost_button(
+                ui,
+                tokens,
+                "Add a pair",
+                Some(Mark::Glyph(crate::icons::Glyph::Plus)),
+                true,
+            )
+            .clicked()
+            {
                 mapping.push((String::new(), String::new()));
             }
             if !mapping.is_empty() {
@@ -2148,10 +2358,26 @@ pub fn transfer(
                 .color(tokens.text_faint),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if design::primary_button(ui, tokens, "Merge both ways", true).clicked() {
+                if design::primary_button(
+                    ui,
+                    tokens,
+                    "Merge both ways",
+                    Some(Mark::Glyph(crate::icons::Glyph::GitMerge)),
+                    true,
+                )
+                .clicked()
+                {
                     sync_action = Some("sync.bidirectional");
                 }
-                if design::ghost_button(ui, tokens, "Delete extras", true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    "Delete extras",
+                    Some(Mark::Glyph(crate::icons::Glyph::Trash)),
+                    true,
+                )
+                .clicked()
+                {
                     sync_action = Some("sync.dataDelete");
                 }
             });
@@ -2404,10 +2630,26 @@ pub fn users(
                 tokens.text_dim,
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if design::primary_button(ui, tokens, "Create user", true).clicked() {
+                if design::primary_button(
+                    ui,
+                    tokens,
+                    "Create user",
+                    Some(Mark::Glyph(crate::icons::Glyph::UserPlus)),
+                    true,
+                )
+                .clicked()
+                {
                     create = true;
                 }
-                if design::ghost_button(ui, tokens, tr("Refresh"), true).clicked() {
+                if design::ghost_button(
+                    ui,
+                    tokens,
+                    tr("Refresh"),
+                    Some(Mark::Glyph(crate::icons::Glyph::Refresh)),
+                    true,
+                )
+                .clicked()
+                {
                     refresh = true;
                 }
             });
@@ -2597,21 +2839,21 @@ pub fn welcome(ui: &mut egui::Ui, session: &mut Session, state: &mut UiState, to
                 let left = card(start, tokens, floor, |ui| {
                     ui.label(RichText::new("Start here").size(12.5).color(tokens.text));
                     ui.add_space(4.0);
-                    if design::primary_button(ui, tokens, "Add a connection", true).clicked() {
+                    if design::primary_button(ui, tokens, "Add a connection", Some(Mark::Glyph(crate::icons::Glyph::Plug)) , true).clicked() {
                         state.open_connection_dialog(None);
                     }
-                    if design::ghost_button(ui, tokens, "Load the sample database", true).clicked() {
+                    if design::ghost_button(ui, tokens, "Load the sample database", Some(Mark::Glyph(crate::icons::Glyph::Database)) , true).clicked() {
                         state.want_demo = true;
                     }
-                    if design::ghost_button(ui, tokens, "New query tab", true).clicked() {
+                    if design::ghost_button(ui, tokens, "New query tab", Some(Mark::Glyph(crate::icons::Glyph::Queries)) , true).clicked() {
                         let index = session.add_tab(TabKind::Query, "Query", session.active_conn);
                         state.active_tab_override = Some(index);
                     }
-                    if design::ghost_button(ui, tokens, "Jobs and automation", true).clicked() {
+                    if design::ghost_button(ui, tokens, "Jobs and automation", Some(Mark::Glyph(crate::icons::Glyph::Jobs)) , true).clicked() {
                         let index = session.add_tab(TabKind::Jobs, "Jobs", None);
                         state.active_tab_override = Some(index);
                     }
-                    if design::ghost_button(ui, tokens, "Command palette", true).clicked() {
+                    if design::ghost_button(ui, tokens, "Command palette", Some(Mark::Glyph(crate::icons::Glyph::Search)) , true).clicked() {
                         state.palette_open = true;
                     }
                     ui.add_space(8.0);

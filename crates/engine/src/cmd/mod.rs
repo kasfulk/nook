@@ -18,6 +18,17 @@ use nook_model::ResultSet;
 
 use crate::{Conn, ConnState, Level, Params, Session, SshSecret, Tab, TableRef, Tunnel};
 
+/// Editor text belongs to a query tab. A pinned tab is a readable copy, so every command that
+/// writes the editor refuses it by name instead of quietly changing a snapshot.
+pub(crate) fn ensure_writable(session: &Session) -> Result<()> {
+    match session.active_tab() {
+        Ok(tab) if tab.kind == crate::TabKind::Pinned => Err(Error::config(
+            "a pinned result is read-only; open a query tab to run SQL",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Public entry point for the CLI and MCP: open a connection by index.
 pub fn open_now(session: &mut Session, index: usize) -> Result<()> {
     open_conn(session, index)
@@ -331,20 +342,21 @@ pub fn preview_table(
         .get(index)
         .and_then(|c| c.driver.as_ref().map(|d| d.dialect()))
         .unwrap_or(Some(nook_core::Dialect::Sqlite));
+    let limit = limit.clamp(1, 500);
     let dialect = match driver_dialect {
         Some(d) => d,
         None => {
-            return Err(Error::unsupported(format!(
-                "{} does not speak SQL; the grid needs SQL",
-                session
-                    .conns
-                    .get(index)
-                    .map(|c| c.cfg.kind.label())
-                    .unwrap_or("The connection")
-            )))
+            // A native engine's preview is the same page its grid would show, without the tab.
+            return session.driver_for(index)?.fetch_table(
+                table.schema.as_deref(),
+                &table.table,
+                limit,
+                0,
+                None,
+                None,
+            );
         }
     };
-    let limit = limit.clamp(1, 500);
     let sql = page_select(table, dialect, "", "", limit, 0);
     let started = std::time::Instant::now();
     let mut result = session.driver_for(index)?.run_script(&sql, limit)?;
@@ -352,6 +364,22 @@ pub fn preview_table(
         result.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     }
     Ok(result)
+}
+
+/// The conditions a request carries, parsed by the one compiler. A request with no `filters` key
+/// is an empty list — clearing — while a `filters` that is not a list is refused rather than
+/// silently read as empty, which would drop a filter the caller meant to set.
+pub fn filters_arg(p: &Params) -> Result<Vec<crate::filter::Filter>> {
+    match p.raw().get("filters") {
+        None => Ok(Vec::new()),
+        Some(serde_json::Value::Array(items)) => {
+            items.iter().map(crate::filter::Filter::from_json).collect()
+        }
+        Some(other) => Err(Error::config(format!(
+            "parameter \"filters\" must be a list, got {}",
+            crate::json_kind(other)
+        ))),
+    }
 }
 
 /// The session dialect for `conn`, or a named refusal for non-SQL engines. Every SQL-generating
@@ -431,13 +459,50 @@ pub fn load_grid(session: &mut Session, tab_index: usize) -> Result<()> {
             return Ok(());
         }
     }
-    let (sql, table) = grid_select(
-        session
-            .tabs
-            .get(tab_index)
-            .ok_or_else(|| Error::not_found("tab is gone"))?,
-    )?;
-    let result = run_sql(session, conn_index, &sql, None);
+    let bound = session
+        .tabs
+        .get(tab_index)
+        .and_then(|tab| tab.grid.table.clone())
+        .ok_or_else(|| Error::config("this data tab is not bound to a table"))?;
+    let result = if grid_is_native(session, tab_index) {
+        // The grid's page for a command-speaking engine: its own fetch, the tab's page, order and
+        // filter — no statement invented for it.
+        let (schema, name, size, offset, order, filter) = {
+            let tab = session
+                .tabs
+                .get(tab_index)
+                .ok_or_else(|| Error::not_found("tab is gone"))?;
+            let table = &bound;
+            let size = tab.grid.page_size.clamp(1, 100_000);
+            let offset = tab.grid.page.saturating_mul(size);
+            let order = (!tab.grid.order.trim().is_empty()).then(|| tab.grid.order.clone());
+            let filter = (!tab.grid.filter.trim().is_empty()).then(|| tab.grid.filter.clone());
+            (
+                table.schema.clone(),
+                table.table.clone(),
+                size,
+                offset,
+                order,
+                filter,
+            )
+        };
+        session.driver_for(conn_index)?.fetch_table(
+            schema.as_deref(),
+            &name,
+            size,
+            offset,
+            order.as_deref(),
+            filter.as_deref(),
+        )
+    } else {
+        let (sql, _table) = grid_select(
+            session
+                .tabs
+                .get(tab_index)
+                .ok_or_else(|| Error::not_found("tab is gone"))?,
+        )?;
+        run_sql(session, conn_index, &sql, None)
+    };
     let conn_index_again = conn_index;
     let tab = session
         .tabs
@@ -447,7 +512,7 @@ pub fn load_grid(session: &mut Session, tab_index: usize) -> Result<()> {
         Ok(rs) => {
             tab.grid.result = rs;
             tab.grid.error = None;
-            tab.grid.table = Some(table);
+            tab.grid.table = Some(bound);
             tab.grid.elapsed_ms = tab.grid.result.elapsed_ms;
         }
         Err(e) => {
@@ -518,29 +583,40 @@ pub fn bind_grid_table(session: &mut Session, tab_index: usize, table: TableRef)
         .get(tab_index)
         .and_then(|t| t.conn)
         .ok_or_else(|| Error::config("this tab has no connection"))?;
-    let info = session
+    let mut info = session
         .conns
         .get(conn_index)
         .and_then(|c| c.catalog.as_ref())
         .and_then(|cat| cat.find_table(table.schema.as_deref(), &table.table))
         .cloned();
-    let dialect = match session
+    // A command-speaking engine's catalog is a scan taken at connect time, so a collection or hash
+    // prefix created since then is missing from it and opening it by name would bind nothing.
+    // One refresh on a miss gives the table its key.
+    let native = session
+        .conns
+        .get(conn_index)
+        .and_then(|c| c.driver.as_ref().map(|d| d.dialect().is_none()))
+        .unwrap_or(false);
+    if info.is_none() && native {
+        refresh_catalog(session, conn_index)?;
+        info = session
+            .conns
+            .get(conn_index)
+            .and_then(|c| c.catalog.as_ref())
+            .and_then(|cat| cat.find_table(table.schema.as_deref(), &table.table))
+            .cloned();
+    }
+    // A connection that speaks commands rather than SQL still has a grid: the page comes from its
+    // own `fetch_table`, and `grid.apply` writes through `apply_rows`. `native` is the marker the
+    // rest of the engine reads, in the same slot a SQL dialect name sits in.
+    let dialect = session
         .conns
         .get(conn_index)
         .and_then(|c| c.driver.as_ref().map(|d| d.dialect()))
-        .unwrap_or(Some(nook_core::Dialect::Sqlite))
-    {
-        Some(d) => d,
-        None => {
-            return Err(Error::unsupported(format!(
-                "{} does not speak SQL; the grid needs SQL",
-                session
-                    .conns
-                    .get(conn_index)
-                    .map(|c| c.cfg.kind.label())
-                    .unwrap_or("The connection")
-            )))
-        }
+        .unwrap_or(Some(nook_core::Dialect::Sqlite));
+    let dialect_name = match dialect {
+        Some(d) => dialect_name(d),
+        None => "native",
     };
     let tab = session
         .tabs
@@ -565,7 +641,7 @@ pub fn bind_grid_table(session: &mut Session, tab_index: usize, table: TableRef)
         .filter(|(name, _)| info.as_ref().is_some_and(|t| t.column(name).is_some()))
         .collect();
     tab.payload
-        .insert("dialect".into(), serde_json::json!(dialect_name(dialect)));
+        .insert("dialect".into(), serde_json::json!(dialect_name));
     match info {
         Some(t) => {
             tab.grid.columns = t.columns.clone();
@@ -605,6 +681,17 @@ pub fn column_widths(conn_id: &str, table: &TableRef) -> Result<Vec<(String, f32
                 .collect()
         })
         .unwrap_or_default())
+}
+
+/// Whether this tab's grid is backed by a command-speaking engine rather than SQL. Set by
+/// `bind_grid_table`; the page, the preview and the apply all read it from one place.
+pub fn grid_is_native(session: &Session, tab_index: usize) -> bool {
+    session
+        .tabs
+        .get(tab_index)
+        .and_then(|t| t.payload.get("dialect"))
+        .and_then(|v| v.as_str())
+        == Some("native")
 }
 
 pub(crate) fn dialect_name(d: nook_core::Dialect) -> &'static str {

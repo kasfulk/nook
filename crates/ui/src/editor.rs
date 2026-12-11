@@ -220,6 +220,7 @@ pub fn show(
     // The band sits between the toolbar and the script: it drafts *into* this tab, so a modal would
     // cover the editor it exists to fill.
     crate::ai::band(ui, session, state, tokens);
+    crate::builder::band(ui, session, state, tokens);
     layout.popup = sql_area(ui, session, tab_index, state, tokens, &mut layout);
     // `.prog`: a 2px accent rule along the editor's top edge while a run is in the background.
     // Gated on the tab's own running job — the same one `toolbar` reads to enable Stop — so a
@@ -337,11 +338,9 @@ pub fn show_pane(
     let mut actions = Actions::default();
     let pane_id = egui::Id::new(("editor-split", tab_index));
 
-    let split = session.tabs[tab_index].sql.split.take();
-    let Some(mut split) = split else {
+    if session.tabs[tab_index].sql.split.is_none() {
         return layout;
-    };
-    let caret = caret_in(&split.text, 0);
+    }
     // The right pane has its own editor and its own jobs: only a `pane: "right"` run is this
     // toolbar's to report or cancel.
     let tab_id = session.tabs[tab_index].id;
@@ -350,31 +349,56 @@ pub fn show_pane(
         .running_for_tab(tab_id)
         .filter(|job| job.right)
         .cloned();
-    layout.toolbar = Some(toolbar(
-        ui,
-        caret,
-        &split.text,
-        tokens,
-        &mut actions,
-        running_job.as_ref(),
-    ));
-    // The pane's Run runs *its* text: `sql.run` is handed the script explicitly, so the engine does
-    // not fall back to the left pane's editor text.
+    layout.toolbar = Some({
+        let text = session.tabs[tab_index]
+            .sql
+            .split
+            .as_ref()
+            .map(|split| split.text.as_str())
+            .unwrap_or_default();
+        toolbar(
+            ui,
+            caret_in(text, 0),
+            text,
+            tokens,
+            &mut actions,
+            running_job.as_ref(),
+        )
+    });
+    // The pane's Run runs *its* text, through the same routing as the left pane's: a script streams
+    // in the background, a parameterised one stays blocking because binding is `sql.run`'s job. The
+    // split is still in the tab here, so `sql.runAsync` can record the run it is about to stream.
     if let Some((command, mut params)) = actions.command.take() {
         if command == "sql.run" {
-            params["sql"] = serde_json::Value::String(split.text.clone());
+            let text = session.tabs[tab_index]
+                .sql
+                .split
+                .as_ref()
+                .map(|split| split.text.clone())
+                .unwrap_or_default();
+            params["sql"] = serde_json::Value::String(text.clone());
             // `pane: right` is what keeps this run's rows in `SplitState.results` instead of
             // replacing the left pane's.
             params["pane"] = serde_json::Value::String("right".into());
-        }
-        // The right pane stays blocking: `split` is taken out of the tab for this paint, so a
-        // background run's rows would land while `SplitState` is not reachable. The pane's own
-        // register is the open work named in `docs/gaps.md`.
-        if let Err(e) = session.run(command, params) {
+            let id = if should_run_async(&text) {
+                "sql.runAsync"
+            } else {
+                "sql.run"
+            };
+            if let Err(e) = session.run(id, params) {
+                session.log(Level::Error, format!("{id}: {e}"));
+            }
+            ui.ctx().request_repaint();
+        } else if let Err(e) = session.run(command, params) {
             session.log(Level::Warn, e.to_string());
         }
     }
     actions.command = None;
+    // Taken after the dispatch: a background run's messages land in the tab's `SplitState` between
+    // frames, so it has to be back in the tab by the end of this one.
+    let Some(mut split) = session.tabs[tab_index].sql.split.take() else {
+        return layout;
+    };
     design::band_fill(
         ui,
         design::EDITOR_H,
@@ -404,17 +428,11 @@ pub fn show_pane(
     // The right pane's own result: a plain read-only table of the last run's rows. The full register
     // (views, copy, selection) stays on the left pane — this is two queries side by side, not two
     // result workbenches, and a second register is a second set of rules for no extra question.
-    let pane_rows = session.tabs[tab_index]
-        .sql
-        .split
-        .as_ref()
-        .and_then(|split| {
-            split
-                .results
-                .iter()
-                .rev()
-                .find_map(|run| run.result.clone())
-        });
+    let pane_rows = split
+        .results
+        .iter()
+        .rev()
+        .find_map(|run| run.result.clone());
     if let Some(rs) = pane_rows.as_ref() {
         let _ = state;
         ui.spacing_mut().item_spacing = egui::vec2(f32::from(design::S4), 2.0);
@@ -459,6 +477,8 @@ struct Actions {
     clear: bool,
     /// Open the AI band, or close it if it is already open.
     toggle_ai: bool,
+    /// Open the query builder band, or close it if it is already open.
+    toggle_builder: bool,
 }
 
 /// The strip's contents: the script's statements, the one the caret is in, and the one that failed.
@@ -834,6 +854,21 @@ fn toolbar(
             .clicked()
             {
                 actions.toggle_ai = true;
+            }
+            if design::toolbar_button(
+                ui,
+                tokens,
+                "Builders",
+                None,
+                tokens.panel_high,
+                Emphasis::Plain,
+                true,
+                |_| {},
+            )
+            .on_hover_text("Build a SELECT from the catalog: conditions, ordering, grouping")
+            .clicked()
+            {
+                actions.toggle_builder = true;
             }
             // The design's right cluster: the caret read-out, a divider, then the trailing fact.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1276,6 +1311,18 @@ fn dispatch(
             // typing is never overwritten by the session's stored values.
             crate::ai::seed(session, &mut state.ai_form);
         }
+        acted = true;
+    }
+    if actions.toggle_builder {
+        actions.toggle_builder = false;
+        state.builder_band = match state.builder_band.take() {
+            Some(_) => None,
+            None => {
+                let mut form = crate::builder::BuilderForm::default();
+                crate::builder::seed(session, &mut form);
+                Some(form)
+            }
+        };
         acted = true;
     }
     if let Some(text) = actions.copy.take() {
@@ -1783,17 +1830,7 @@ mod tests {
         // take whatever the worker sent, and wait for a run that is still going so a frame after a
         // click paints the result the click asked for.
         let input = {
-            let (session, _, _) = pane_state;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                session.pump();
-                if !session.runner.jobs().any(|j| j.state.is_running())
-                    || std::time::Instant::now() > deadline
-                {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            wait_for_runs(pane_state);
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(
                     pos2(0.0, 0.0),
@@ -1849,6 +1886,63 @@ mod tests {
             );
             let index = session.active_tab.unwrap_or(0);
             layout = show(&mut child, session, index, state, tokens);
+        });
+        out.textures_delta.clear();
+        let mut frame = collect(&out.shapes);
+        frame.layout = layout;
+        frame
+    }
+
+    /// The app's frame-level pump: take whatever the workers sent and wait for a run still going, so
+    /// a frame after a click paints what the click asked for. [`paint`] skips it on purpose — a
+    /// running state has, by definition, not settled.
+    fn wait_for_runs(pane_state: &mut (Session, UiState, Tokens)) {
+        let session = &mut pane_state.0;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            session.pump();
+            if !session.runner.jobs().any(|j| j.state.is_running())
+                || std::time::Instant::now() > deadline
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// One frame of a split tab's right pane alone, at the app's own pane rect: the pane's toolbar,
+    /// text and rows without the left editor beside it, so its paint can be read on its own. `pump`
+    /// mirrors [`frame_in`] — off only while asserting a run's *running* state.
+    fn pane_frame(
+        ctx: &egui::Context,
+        pane_state: &mut (Session, UiState, Tokens),
+        events: Vec<egui::Event>,
+        time: f64,
+        pump: bool,
+    ) -> Frame {
+        if pump {
+            wait_for_runs(pane_state);
+        }
+        let (session, state, tokens) = pane_state;
+        tokens.apply(ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                pos2(0.0, 0.0),
+                egui::vec2(1440.0, 900.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let index = session.active_tab.unwrap_or(0);
+        let mut layout = Layout::default();
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(pane())
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            layout = show_pane(&mut child, session, index, state, tokens);
         });
         out.textures_delta.clear();
         let mut frame = collect(&out.shapes);
@@ -2205,6 +2299,108 @@ mod tests {
         );
     }
 
+    /// The right pane's Run streams like the left editor's: the script starts a background job bound
+    /// to the right pane, the pane paints the running state while it is in flight, and the rows land
+    /// in `SplitState` — the left pane's own results are never touched.
+    #[test]
+    fn the_right_pane_runs_in_the_background_and_keeps_its_rows() {
+        let ctx = egui::Context::default();
+        let tokens = Tokens::of("dark");
+        let mut world = world("split-run", "select 1 as a;");
+        world
+            .0
+            .run("sql.splitPane", serde_json::json!({ "on": true }))
+            .expect("the tab splits");
+        let index = world.0.active_tab.unwrap();
+        let tab_id = world.0.tabs[index].id;
+        world.0.tabs[index].sql.split.as_mut().unwrap().text =
+            "select 40 + 2 as b;\nselect 3 + 4 as c;".into();
+
+        let run = pane_frame(&ctx, &mut world, Vec::new(), 1.0, true);
+        let events = click(run.hit("Run"));
+        // The click's own frame dispatches; the running state is painted by the frame after it. No
+        // pump on either, so the job nothing drained is still running when measured.
+        let _ = pane_frame(&ctx, &mut world, events, 1.1, false);
+        let f = pane_frame(&ctx, &mut world, Vec::new(), 1.2, false);
+        assert!(
+            f.shows("Executing 1/2"),
+            "the pane's pill names the statement being read"
+        );
+        let stop = f.label("Stop");
+        assert!(
+            f.fills
+                .iter()
+                .any(|(rect, fill)| *fill == tokens.panel_high && rect.contains(stop.center())),
+            "the pane's Stop is enabled while its job runs"
+        );
+        let job = world
+            .0
+            .runner
+            .running_for_tab(tab_id)
+            .expect("a background job for the tab");
+        assert!(job.right, "the job was started for the right pane");
+
+        let f = pane_frame(&ctx, &mut world, Vec::new(), 1.3, true);
+        let split = world.0.tabs[index].sql.split.as_ref().unwrap();
+        assert_eq!(split.results.len(), 2, "two statements, two runs");
+        let first = split.results[0]
+            .result
+            .as_ref()
+            .expect("the first statement's rows");
+        assert_eq!(first.columns, vec!["b".to_string()]);
+        assert_eq!(first.rows[0][0].display(), "42");
+        let second = split.results[1]
+            .result
+            .as_ref()
+            .expect("the second statement's rows");
+        assert_eq!(second.columns, vec!["c".to_string()]);
+        assert_eq!(second.rows[0][0].display(), "7");
+        assert!(
+            world.0.tabs[index].sql.results.is_empty(),
+            "the left pane's results are untouched"
+        );
+        // The pane paints the last run it has: the second statement's own cell. Neither value is a
+        // substring of the script, so the painted "7" can only come from the rows table.
+        assert!(
+            f.texts.iter().any(|(_, text)| text == "7"),
+            "the pane paints its own rows"
+        );
+    }
+
+    /// A parameterised pane script stays on the blocking path: the worker cannot bind, so the pane
+    /// creates no job and nothing lands in its results.
+    #[test]
+    fn a_parameterised_pane_script_stays_blocking() {
+        let ctx = egui::Context::default();
+        let mut world = world("split-bind", "select 1 as a;");
+        world
+            .0
+            .run("sql.splitPane", serde_json::json!({ "on": true }))
+            .expect("the tab splits");
+        let index = world.0.active_tab.unwrap();
+        world.0.tabs[index].sql.split.as_mut().unwrap().text = "select :id;".into();
+
+        let run = pane_frame(&ctx, &mut world, Vec::new(), 1.0, true);
+        let events = click(run.hit("Run"));
+        let f = pane_frame(&ctx, &mut world, events, 1.1, false);
+        assert_eq!(
+            world.0.runner.jobs().count(),
+            0,
+            "a parameterised script creates no background job"
+        );
+        assert!(!f.shows("Executing"), "the pane paints no running state");
+        assert!(
+            world.0.tabs[index]
+                .sql
+                .split
+                .as_ref()
+                .unwrap()
+                .results
+                .is_empty(),
+            "the unbound script recorded nothing"
+        );
+    }
+
     /// Parameterised scripts and empty text stay on the blocking path: binding is `sql.run`'s job
     /// and sending `:name` raw to the server is a syntax error.
     #[test]
@@ -2321,6 +2517,7 @@ mod tests {
             "Format",
             "Clear",
             "Generate SQL",
+            "Builders",
         ];
         let buttons = kept
             .iter()
@@ -2359,9 +2556,10 @@ mod tests {
                     ("Format", None),
                     ("Clear", None),
                     ("Generate SQL", None),
+                    ("Builders", None),
                 ]
-                .iter()
-                .map(|(label, mark)| design::toolbar_button_width(ui, &world.2, label, *mark))
+                .into_iter()
+                .map(|(label, mark)| design::toolbar_button_width(ui, &world.2, label, mark))
                 .sum();
                 let cut: f32 = ["Chart", "Pivot", "Save snippet", "Export ▾"]
                     .iter()
@@ -2384,6 +2582,22 @@ mod tests {
             "the design's toolbar is {} wide against {inner}",
             measured.1
         );
+    }
+
+    #[test]
+    fn the_builders_button_toggles_the_band() {
+        let ctx = egui::Context::default();
+        let mut world = world("builders", "select 1;\n");
+        let events = click_hit(&ctx, &mut world, "Builders", 1.0);
+        let _ = frame(&ctx, &mut world, events, 1.1);
+        assert_eq!(
+            world.1.builder_band.as_ref().map(|form| form.kind),
+            Some(crate::builder::Kind::Find),
+            "Builders opened the find band"
+        );
+        let events = click_hit(&ctx, &mut world, "Builders", 1.2);
+        let _ = frame(&ctx, &mut world, events, 1.3);
+        assert!(world.1.builder_band.is_none(), "a second click closes it");
     }
 
     #[test]

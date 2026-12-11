@@ -28,6 +28,9 @@ pub fn commands() -> Vec<CommandSpec> {
             .params(r#"{"path":"~/data/seed.sql"}"#),
         CommandSpec::new("tools.exportExcel", "Export a query result to Excel", "Tools", export_excel)
             .params(r#"{"sql":"select * from users","path":"~/exports/users.xlsx"}"#),
+        CommandSpec::new("tools.exportDbf", "Export a query result to DBF", "Tools", export_dbf)
+            .params(r#"{"sql":"select * from users","path":"~/exports/users.dbf"}"#)
+            .help("dBASE III: all columns become text fields, as wide as the widest value. Cells over 254 bytes are refused rather than truncated."),
         CommandSpec::new("quickOpen.search", "Quick-open search", "Tools", quick_open_search)
             .params(r#"{"query":"cust","limit":40}"#)
             .help("One query, ranked hits across every open catalog plus saved queries and open tabs. This is what Cmd+P runs."),
@@ -274,6 +277,19 @@ pub(crate) fn parse_mapping(entries: &[String]) -> Result<Option<Vec<(String, St
         map.push((source.to_string(), target.to_string()));
     }
     Ok(Some(map))
+}
+
+/// The first target two sources claim, if any: two sources into one column is not a mapping, it is
+/// a race for the column.
+pub(crate) fn duplicate_target(map: &[(String, String)]) -> Option<&str> {
+    let mut seen: Vec<&str> = Vec::with_capacity(map.len());
+    for (_, target) in map {
+        if seen.contains(&target.as_str()) {
+            return Some(target);
+        }
+        seen.push(target);
+    }
+    None
 }
 
 /// How an import treats rows that already exist.
@@ -861,6 +877,41 @@ fn export_excel(session: &mut Session, p: &Params) -> Result<serde_json::Value> 
     }))
 }
 
+fn export_dbf(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
+    let index = session.resolve_conn(p)?;
+    let sql = p
+        .str_opt("sql")
+        .ok_or_else(|| Error::config("pass \"sql\""))?;
+    let result = run_sql(session, index, &sql, None)?;
+    let columns = result.columns.clone();
+    let rows: Vec<Vec<String>> = result
+        .rows
+        .iter()
+        .map(|row| row.iter().map(|v| v.as_text()).collect())
+        .collect();
+    let path = crate::cmd::grid::expand(
+        &p.str_opt("path")
+            .unwrap_or_else(|| format!("exports/query-{}.dbf", crate::jobs::now())),
+        &session.home,
+    );
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Error::io(format!("create {}: {e}", parent.display())))?;
+    }
+    let written = crate::dbf::write(&path, &columns, &rows)?;
+    let bytes = std::fs::metadata(&path)
+        .map_err(|e| Error::io(format!("stat {}: {e}", path.display())))?
+        .len();
+    session.log(Level::Success, format!("exported to {}", path.display()));
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "rows": written,
+        "columns": columns.len(),
+        "bytes": bytes,
+        "format": "dbf",
+    }))
+}
+
 /// JSON, two shapes: `.jsonl` streams a line at a time, `.json` is one array read whole.
 ///
 /// A JSON array cannot be streamed without a streaming parser, and `serde_json` is not one. Saying
@@ -1078,6 +1129,7 @@ fn import_wizard(session: &mut Session, p: &Params) -> Result<serde_json::Value>
     let path = crate::cmd::grid::expand(&p.str_arg("path")?, &session.home);
     let reference = TableRef::parse(&p.str_arg("table")?);
     let index = session.resolve_conn(p)?;
+    let mapping = parse_mapping(&p.list("columnMapping"))?;
     let sample_limit = p.int_opt("sample", 500).clamp(1, 50_000) as usize;
     let preview_rows = p.int_opt("preview", 20).clamp(1, 200) as usize;
     let delimiter = p
@@ -1253,31 +1305,58 @@ fn import_wizard(session: &mut Session, p: &Params) -> Result<serde_json::Value>
         .and_then(|c| c.catalog.as_ref())
         .and_then(|cat| cat.find_table(reference.schema.as_deref(), &reference.table))
         .cloned();
+    // A mapping is validated with the same function the import itself uses, so the dry run cannot
+    // promise a mapping the commit would refuse.
+    let mapped = match &mapping {
+        Some(map) => {
+            if let Some(target) = duplicate_target(map) {
+                return Err(Error::config(format!(
+                    "two sources map to '{target}'; a column takes one source"
+                )));
+            }
+            let (targets, types) =
+                plan_columns(session, index, &reference, &file_columns, Some(map), &[])?;
+            Some((map, targets, types))
+        }
+        None => None,
+    };
     let mut columns = crate::infer::report(&file_columns, &samples);
     let mut notes = notes;
     if let Some(table) = &table {
         for column in columns.iter_mut() {
             let name = column["source"].as_str().unwrap_or_default().to_string();
-            match table.column(&name) {
-                Some(existing) => {
-                    column["target"] = json!(name);
-                    column["target_type"] = json!(existing.type_name);
-                    let inferred = column["inferred"].as_str().unwrap_or("text");
-                    if !type_fits(inferred, &existing.type_name) {
-                        notes.push(format!(
-                            "column '{name}' infers as {inferred} but the table holds {}; the \
-                             import coerces per the table's type",
-                            existing.type_name
-                        ));
+            let (target, declared) = match &mapped {
+                Some((map, targets, types)) => {
+                    match map.iter().position(|(source, _)| source == &name) {
+                        Some(i) => (json!(targets[i]), types[i].clone()),
+                        None => {
+                            notes
+                                .push(format!("column '{name}' is not mapped; it will be skipped"));
+                            (serde_json::Value::Null, None)
+                        }
                     }
                 }
-                None => {
-                    column["target"] = serde_json::Value::Null;
+                None => match table.column(&name) {
+                    Some(existing) => (json!(name), Some(existing.type_name.clone())),
+                    None => {
+                        notes.push(format!(
+                            "column '{name}' is not in {}; it will be skipped unless you map it",
+                            reference.key()
+                        ));
+                        (serde_json::Value::Null, None)
+                    }
+                },
+            };
+            column["target"] = target;
+            if let Some(declared) = declared {
+                let inferred = column["inferred"].as_str().unwrap_or("text");
+                if !type_fits(inferred, &declared) {
                     notes.push(format!(
-                        "column '{name}' is not in {}; it will be skipped unless you map it",
-                        reference.key()
+                        "column '{name}' infers as {inferred} but the table holds {declared}; the \
+                         import coerces per the table's type"
                     ));
                 }
+                column["target_type"] = json!(declared);
             }
         }
     } else {

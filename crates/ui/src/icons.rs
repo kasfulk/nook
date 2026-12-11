@@ -8,6 +8,11 @@
 //!
 //! Only the glyphs the shell chrome needs are here. Add the next one from the same design markup
 //! rather than inventing a shape.
+//!
+//! Two sources, one painter: the 13 glyphs the approved design draws are hand-coded here in its
+//! 14-unit box, and everything added on 2026-12-04 is Lucide geometry (ISC licence, see
+//! `ATTRIBUTION.md`) read from its own markup by `icons_lucide` in Lucide's 24-unit box.
+//! The module's `metrics` says which box a glyph speaks.
 
 use egui::{pos2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 
@@ -41,7 +46,151 @@ pub enum Glyph {
     Copy,
     /// An arrow onto a shelf: the register's `.rbar` Export button.
     Export,
+    // Lucide geometry, in Lucide's 24-unit box. Names match the Lucide file unless a comment says
+    // otherwise.
+    Plus,
+    X,
+    Check,
+    Save,
+    Upload,
+    Trash,
+    Pencil,
+    Refresh,
+    RotateCcw,
+    Eye,
+    EyeOff,
+    Link,
+    Zap,
+    Sigma,
+    Hash,
+    Binary,
+    Timer,
+    Plug,
+    Terminal,
+    Users,
+    Pin,
+    Sparkles,
+    Braces,
+    Workflow,
+    Eraser,
+    Ban,
+    Power,
+    Info,
+    List,
+    Folder,
+    File,
+    Server,
+    Settings,
+    Wrench,
+    Shield,
+    Archive,
+    TextCursor,
+    SearchCode,
+    /// `text-align-start`.
+    AlignLeft,
+    RectangleVertical,
+    ListOrdered,
+    ListPlus,
+    ListChecks,
+    CircleOff,
+    ArrowLeftRight,
+    GitMerge,
+    GitCompare,
+    RefreshCw,
+    KeyRound,
+    UserPlus,
+    GitFork,
+    ChartColumn,
+    FileCode,
+    FolderOpen,
+    /// `funnel-x`.
+    FilterX,
+    ClipboardPaste,
+    /// `circle-question-mark`.
+    CircleHelp,
+    ChevronLeft,
+    ChevronRight,
+    ChevronsLeft,
+    ChevronsRight,
 }
+
+/// Every glyph, for tests and audits.
+pub const ALL: &[Glyph] = &[
+    Glyph::Database,
+    Glyph::Queries,
+    Glyph::Jobs,
+    Glyph::Reports,
+    Glyph::Monitor,
+    Glyph::Chevron,
+    Glyph::Search,
+    Glyph::Sun,
+    Glyph::Table,
+    Glyph::Warning,
+    Glyph::Lock,
+    Glyph::Copy,
+    Glyph::Export,
+    Glyph::Plus,
+    Glyph::X,
+    Glyph::Check,
+    Glyph::Save,
+    Glyph::Upload,
+    Glyph::Trash,
+    Glyph::Pencil,
+    Glyph::Refresh,
+    Glyph::RotateCcw,
+    Glyph::Eye,
+    Glyph::EyeOff,
+    Glyph::Link,
+    Glyph::Zap,
+    Glyph::Sigma,
+    Glyph::Hash,
+    Glyph::Binary,
+    Glyph::Timer,
+    Glyph::Plug,
+    Glyph::Terminal,
+    Glyph::Users,
+    Glyph::Pin,
+    Glyph::Sparkles,
+    Glyph::Braces,
+    Glyph::Workflow,
+    Glyph::Eraser,
+    Glyph::Ban,
+    Glyph::Power,
+    Glyph::Info,
+    Glyph::List,
+    Glyph::Folder,
+    Glyph::File,
+    Glyph::Server,
+    Glyph::Settings,
+    Glyph::Wrench,
+    Glyph::Shield,
+    Glyph::Archive,
+    Glyph::TextCursor,
+    Glyph::SearchCode,
+    Glyph::AlignLeft,
+    Glyph::RectangleVertical,
+    Glyph::ListOrdered,
+    Glyph::ListPlus,
+    Glyph::ListChecks,
+    Glyph::CircleOff,
+    Glyph::ArrowLeftRight,
+    Glyph::GitMerge,
+    Glyph::GitCompare,
+    Glyph::RefreshCw,
+    Glyph::KeyRound,
+    Glyph::UserPlus,
+    Glyph::GitFork,
+    Glyph::ChartColumn,
+    Glyph::FileCode,
+    Glyph::FolderOpen,
+    Glyph::FilterX,
+    Glyph::ClipboardPaste,
+    Glyph::CircleHelp,
+    Glyph::ChevronLeft,
+    Glyph::ChevronRight,
+    Glyph::ChevronsLeft,
+    Glyph::ChevronsRight,
+];
 
 /// The design's stroke, in its 14-unit box.
 const DESIGN_STROKE: f32 = 1.5;
@@ -49,18 +198,55 @@ const DESIGN_STROKE: f32 = 1.5;
 const DESIGN_BOX: f32 = 14.0;
 /// Samples per cubic segment. The curves here span at most a dozen pixels, so this is plenty and the
 /// cost is a handful of points per icon.
-const CURVE_STEPS: usize = 12;
+pub(crate) const CURVE_STEPS: usize = 12;
 
-/// Paints `glyph` centred in `rect`, scaled from the design's box, in `colour`. Returns the rectangle
+/// The grid and ink weight a glyph's geometry speaks: the design's own 14-unit box for the glyphs
+/// its markup draws, Lucide's 24-unit box for the rest.
+fn metrics(glyph: Glyph) -> (f32, f32) {
+    match glyph {
+        Glyph::Database
+        | Glyph::Queries
+        | Glyph::Jobs
+        | Glyph::Reports
+        | Glyph::Monitor
+        | Glyph::Chevron
+        | Glyph::Search
+        | Glyph::Sun
+        | Glyph::Table
+        | Glyph::Warning
+        | Glyph::Lock
+        | Glyph::Copy
+        | Glyph::Export => (DESIGN_BOX, DESIGN_STROKE),
+        _ => (crate::icons_lucide::BOX, crate::icons_lucide::STROKE),
+    }
+}
+
+/// Paints `glyph` centred in `rect`, scaled from its own box, in `colour`. Returns the rectangle
 /// the glyph covers, so a caller can check that it stayed inside the space it was given.
 pub fn glyph(ui: &egui::Ui, rect: Rect, glyph: Glyph, colour: Color32) -> Rect {
-    let scale = scale_of(rect);
-    let at = mapper(rect);
-    let stroke = Stroke::new(DESIGN_STROKE * scale, colour);
-    let (paths, rings, boxes) = geometry(glyph, &at, scale);
+    let (unit, weight) = metrics(glyph);
+    let scale = rect.width().min(rect.height()) / unit;
+    let at = mapper_box(rect, unit);
+    let stroke = Stroke::new(weight * scale, colour);
+    let (paths, rings, boxes) = shapes(glyph, &at, scale);
     let painter = ui.painter();
     paint(painter, &paths, &rings, &boxes, stroke, scale);
     bounds(&paths, &rings, &boxes).expand(stroke.width / 2.0)
+}
+
+/// The polylines, rings and rounded boxes of one glyph, mapped through `at`.
+fn shapes(glyph: Glyph, at: &impl Fn(f32, f32) -> Pos2, scale: f32) -> (Lines, Rings, Boxes) {
+    match crate::icons_lucide::markup(glyph) {
+        Some(markup) => (
+            crate::icons_lucide::paths(markup)
+                .into_iter()
+                .map(|line| line.into_iter().map(|p| at(p.x, p.y)).collect())
+                .collect(),
+            Vec::new(),
+            Vec::new(),
+        ),
+        None => geometry(glyph, at, scale),
+    }
 }
 
 fn paint(
@@ -87,21 +273,17 @@ fn paint(
     }
 }
 
-/// Maps a point of the design's 14-unit box onto `rect`, keeping the glyph square and centred.
-fn mapper(rect: Rect) -> impl Fn(f32, f32) -> Pos2 {
+/// Maps a point of a `unit`-sized box onto `rect`, keeping the glyph square and centred.
+fn mapper_box(rect: Rect, unit: f32) -> impl Fn(f32, f32) -> Pos2 {
     let size = rect.width().min(rect.height());
     let square = Rect::from_center_size(rect.center(), Vec2::splat(size));
-    let scale = size / DESIGN_BOX;
+    let scale = size / unit;
     move |x: f32, y: f32| pos2(square.left() + x * scale, square.top() + y * scale)
-}
-
-fn scale_of(rect: Rect) -> f32 {
-    rect.width().min(rect.height()) / DESIGN_BOX
 }
 
 /// Polyline for one cubic segment, sampled at [`CURVE_STEPS`]. Affine mapping commutes with the
 /// Bézier evaluation, so sampling the mapped control points traces the same curve.
-fn cubic(
+pub(crate) fn cubic(
     at: &impl Fn(f32, f32) -> Pos2,
     from: (f32, f32),
     control_one: (f32, f32),
@@ -304,6 +486,8 @@ fn geometry(glyph: Glyph, at: &impl Fn(f32, f32) -> Pos2, scale: f32) -> (Lines,
             Vec::new(),
             Vec::new(),
         ),
+        // Every other glyph comes from Lucide markup and never reaches the hand-coded geometry.
+        _ => (Vec::new(), Vec::new(), Vec::new()),
     }
 }
 
@@ -333,27 +517,11 @@ fn bounds(paths: &[Vec<Pos2>], rings: &[(Pos2, Vec2)], boxes: &[(Rect, f32)]) ->
 mod tests {
     use super::*;
 
-    const ALL: [Glyph; 13] = [
-        Glyph::Database,
-        Glyph::Queries,
-        Glyph::Jobs,
-        Glyph::Reports,
-        Glyph::Monitor,
-        Glyph::Chevron,
-        Glyph::Search,
-        Glyph::Sun,
-        Glyph::Table,
-        Glyph::Warning,
-        Glyph::Lock,
-        Glyph::Copy,
-        Glyph::Export,
-    ];
-
     /// The invariant that matters: a glyph never paints outside the rectangle it is handed, at any
     /// size — including a rectangle that is not square, where the glyph has to be centred.
     #[test]
     fn glyphs_stay_inside_the_rect_they_are_given() {
-        for glyph in ALL {
+        for glyph in ALL.iter().copied() {
             for (width, height) in [
                 (14.0, 14.0),
                 (32.0, 32.0),
@@ -362,9 +530,10 @@ mod tests {
                 (20.0, 64.0),
             ] {
                 let rect = Rect::from_min_size(pos2(120.0, 40.0), Vec2::new(width, height));
-                let scale = scale_of(rect);
-                let (paths, rings, boxes) = geometry(glyph, &mapper(rect), scale);
-                let stroke = DESIGN_STROKE * scale;
+                let (unit, weight) = metrics(glyph);
+                let scale = rect.width().min(rect.height()) / unit;
+                let (paths, rings, boxes) = shapes(glyph, &mapper_box(rect, unit), scale);
+                let stroke = weight * scale;
                 let covered = bounds(&paths, &rings, &boxes).expand(stroke / 2.0);
                 assert!(
                     rect.contains_rect(covered),
@@ -395,7 +564,9 @@ mod tests {
             (Glyph::Export, 3, 0, 0),
         ] {
             let rect = Rect::from_min_size(pos2(0.0, 0.0), Vec2::splat(32.0));
-            let (paths, ring_list, box_list) = geometry(glyph, &mapper(rect), scale_of(rect));
+            let scale = rect.width().min(rect.height()) / DESIGN_BOX;
+            let (paths, ring_list, box_list) =
+                geometry(glyph, &mapper_box(rect, DESIGN_BOX), scale);
             assert_eq!(
                 (paths.len(), ring_list.len(), box_list.len()),
                 (arms, rings, boxes),
@@ -411,10 +582,40 @@ mod tests {
         }
     }
 
+    /// Every Lucide glyph reads into at least one polyline of at least two points, and none paints
+    /// outside its box — the 24-unit grid leaves a 2-unit margin that the stroke's half-width
+    /// honours, which is what keeps the new marks the same optical size as the design's own.
+    #[test]
+    fn every_lucide_glyph_has_geometry() {
+        for glyph in ALL.iter().copied() {
+            if metrics(glyph).0 == DESIGN_BOX {
+                continue;
+            }
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), Vec2::splat(100.0));
+            let (paths, rings, boxes) = shapes(glyph, &mapper_box(rect, 24.0), 100.0 / 24.0);
+            assert!(
+                !paths.is_empty() && rings.is_empty() && boxes.is_empty(),
+                "{glyph:?} has no Lucide geometry"
+            );
+            for path in &paths {
+                assert!(path.len() >= 2, "{glyph:?} paints nothing");
+                for point in path {
+                    assert!(
+                        point.x >= 0.0 && point.x <= 100.0 && point.y >= 0.0 && point.y <= 100.0,
+                        "{glyph:?} paints {point:?} outside its box"
+                    );
+                }
+            }
+        }
+    }
+
     /// The cubic sampler traces the endpoints it is given, so a curve cannot silently drift.
     #[test]
     fn cubic_hits_both_ends() {
-        let at = mapper(Rect::from_min_size(pos2(0.0, 0.0), Vec2::splat(14.0)));
+        let at = mapper_box(
+            Rect::from_min_size(pos2(0.0, 0.0), Vec2::splat(14.0)),
+            DESIGN_BOX,
+        );
         let from = at(0.0, 0.0);
         let to = at(14.0, 14.0);
         let sampled = cubic(&at, (0.0, 0.0), (4.0, 0.0), (10.0, 14.0), (14.0, 14.0));

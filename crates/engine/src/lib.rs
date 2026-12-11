@@ -9,6 +9,7 @@
 //! L3: the session — every user-visible action is a command with an id, and the session owns
 //! connections, tabs, the grid buffer, query history and the job store.
 
+pub mod builder;
 pub mod catalog;
 pub mod cmd;
 pub mod csv;
@@ -330,6 +331,7 @@ pub enum TabKind {
     Report,
     Users,
     Welcome,
+    Pinned,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -385,7 +387,12 @@ pub struct PendingEdit {
     /// and SQLite cannot. The tradeoff is still the one worth making, and it is named here rather than
     /// left to be discovered.
     pub key: Vec<Value>,
-    /// The statement this edit planned to. The grid shows it; the apply re-plans it.
+    /// The changed cells as the grid read them, in `changes` order. A command-speaking engine
+    /// writes with a compare-and-swap, and this is the value it swaps against: the row the user saw,
+    /// not whatever sits there when the apply runs.
+    pub before: Vec<Value>,
+    /// The statement this edit planned to. The grid shows it; the apply re-plans it. For a native
+    /// engine it carries the command instead, one line the drawer shows the same way.
     pub sql: String,
 }
 
@@ -578,6 +585,16 @@ pub struct Tab {
     pub table: Option<Table>,
     /// Free-form payload for the diagram/report/monitor tabs (SQL, chart spec, …).
     pub payload: BTreeMap<String, serde_json::Value>,
+    /// A result copied out of a query tab. A later run cannot change the rows here.
+    pub pinned: Option<Pinned>,
+}
+
+/// The rows a query tab held when someone pinned them.
+#[derive(Debug, Clone)]
+pub struct Pinned {
+    pub statement: String,
+    pub result: ResultSet,
+    pub at: u64,
 }
 
 impl Tab {
@@ -594,6 +611,7 @@ impl Tab {
             sql: SqlState::default(),
             table: None,
             payload: BTreeMap::new(),
+            pinned: None,
         }
     }
 }
@@ -637,6 +655,48 @@ impl Density {
     }
 }
 
+/// The data type classes `data.typeColors` colours, and the theme tokens a class may take.
+pub const TYPE_COLOUR_CLASSES: [&str; 5] = ["number", "date", "boolean", "json", "blob"];
+pub const TYPE_COLOUR_NAMES: [&str; 8] = [
+    "text",
+    "text_dim",
+    "text_faint",
+    "accent",
+    "info",
+    "ok",
+    "warn",
+    "error",
+];
+
+/// The colours the grid starts with: every class in body text, blobs in `info` — the way the grid
+/// painted before the setting existed.
+pub fn default_type_colors() -> BTreeMap<String, String> {
+    let mut map: BTreeMap<String, String> = TYPE_COLOUR_CLASSES
+        .iter()
+        .map(|c| ((*c).to_owned(), "text".to_owned()))
+        .collect();
+    map.insert("blob".into(), "info".into());
+    map
+}
+
+/// The stored `type_colors` blob over the defaults. A hand-edited entry that names no class or no
+/// palette colour is dropped rather than refusing to start.
+pub fn type_colors_from(stored: Option<&serde_json::Value>) -> BTreeMap<String, String> {
+    let mut map = default_type_colors();
+    let Some(entries) = stored.and_then(|value| value.as_object()) else {
+        return map;
+    };
+    for (class, name) in entries {
+        let Some(name) = name.as_str() else {
+            continue;
+        };
+        if TYPE_COLOUR_CLASSES.contains(&class.as_str()) && TYPE_COLOUR_NAMES.contains(&name) {
+            map.insert(class.clone(), name.to_owned());
+        }
+    }
+    map
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub theme: String,
@@ -660,6 +720,10 @@ pub struct Settings {
     /// The largest BLOB the hex editor will load. A 2 GB `bytea` painted as hex is how a database
     /// client eats all the RAM; the refusal names the size instead.
     pub max_blob_bytes: usize,
+    /// The theme colour the grid paints per data type class (`data.typeColors`). The names, not
+    /// hex: a hex chosen for one theme can be unreadable in the other, and the tokens are the only
+    /// colours the interface vouches for.
+    pub type_colors: BTreeMap<String, String>,
     /// The AI provider, model and endpoint behind `ai.generate`. The key is not here: it lives in
     /// the keychain, so the profile file never holds a secret.
     pub ai: nook_ai::AiConfig,
@@ -681,6 +745,7 @@ impl Default for Settings {
             keep_history: 500,
             show_system_objects: false,
             max_blob_bytes: 1024 * 1024,
+            type_colors: default_type_colors(),
             ai: nook_ai::AiConfig::default(),
         }
     }
@@ -739,6 +804,7 @@ impl Session {
         {
             settings.density = density;
         }
+        settings.type_colors = type_colors_from(profiles.settings().get("type_colors"));
         let mut session = Session {
             conns: Vec::new(),
             active_conn: None,
@@ -1046,11 +1112,18 @@ impl Session {
     /// write when nothing changed — an idle app must not touch the file.
     pub fn tab_snapshot(&self) -> String {
         #[derive(serde::Serialize)]
+        struct PinnedSnap<'a> {
+            statement: &'a str,
+            result: &'a ResultSet,
+        }
+        #[derive(serde::Serialize)]
         struct SnapshotTab<'a> {
             kind: &'static str,
             title: &'a str,
             conn: Option<String>,
             sql: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pinned: Option<PinnedSnap<'a>>,
         }
         let kind_name = |kind: TabKind| match kind {
             TabKind::Query => "Query",
@@ -1063,6 +1136,7 @@ impl Session {
             TabKind::Report => "Report",
             TabKind::Users => "Users",
             TabKind::Welcome => "Welcome",
+            TabKind::Pinned => "Pinned",
         };
         let tabs: Vec<SnapshotTab> = self
             .tabs
@@ -1075,6 +1149,10 @@ impl Session {
                     .and_then(|i| self.conns.get(i))
                     .map(|c| c.cfg.id.clone()),
                 sql: &t.sql.text,
+                pinned: t.pinned.as_ref().map(|p| PinnedSnap {
+                    statement: &p.statement,
+                    result: &p.result,
+                }),
             })
             .collect();
         json!({ "tabs": tabs, "active": self.active_tab }).to_string()
@@ -1145,6 +1223,7 @@ impl Session {
                 "Report" => TabKind::Report,
                 "Users" => TabKind::Users,
                 "Welcome" => TabKind::Welcome,
+                "Pinned" => TabKind::Pinned,
                 other => {
                     unknown_kind = Some(other.to_string());
                     TabKind::Query
@@ -1156,10 +1235,32 @@ impl Session {
                     format!("unknown tab kind '{other}'; restoring as Query"),
                 );
             }
-            let mut tab = Tab::new(id, kind, title);
+            let mut tab = Tab::new(id, kind, title.clone());
             tab.conn = conn;
             if let Some(sql) = entry["sql"].as_str() {
                 tab.sql.text = sql.to_string();
+            }
+            if kind == TabKind::Pinned && entry["pinned"].is_object() {
+                #[derive(serde::Deserialize)]
+                struct PinnedData {
+                    statement: String,
+                    result: ResultSet,
+                }
+                match serde_json::from_value::<PinnedData>(entry["pinned"].clone()) {
+                    Ok(p) => {
+                        // A restored tab cannot claim when it was pinned: the clock is not in the
+                        // snapshot.
+                        tab.pinned = Some(Pinned {
+                            statement: p.statement,
+                            result: p.result,
+                            at: 0,
+                        });
+                    }
+                    Err(e) => self.log(
+                        Level::Warn,
+                        format!("tab '{}': pinned result is unreadable: {e}", tab.title),
+                    ),
+                }
             }
             self.tabs.push(tab);
             restored += 1;
@@ -1613,6 +1714,23 @@ mod tests {
     }
 
     #[test]
+    fn type_colors_from_drops_entries_it_cannot_read() {
+        let stored = json!({
+            "blob": "accent",
+            "nope": "accent",
+            "json": 3,
+            "date": "chartreuse",
+        });
+        let map = type_colors_from(Some(&stored));
+        assert_eq!(map["blob"], "accent");
+        assert_eq!(map["json"], "text");
+        assert_eq!(map["date"], "text");
+        assert!(!map.contains_key("nope"));
+        assert_eq!(type_colors_from(Some(&json!(7))), default_type_colors());
+        assert_eq!(type_colors_from(None), default_type_colors());
+    }
+
+    #[test]
     fn unknown_command_is_an_error() {
         let mut s = Session::new();
         let e = s.run("does.not.exist", json!({}));
@@ -1920,6 +2038,7 @@ mod tests {
         PendingEdit {
             kind,
             row: 0,
+            before: Vec::new(),
             column: String::new(),
             value: Value::Null,
             insert: Vec::new(),

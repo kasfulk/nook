@@ -2,18 +2,18 @@
 
 **Stage: alpha** · the core workflows are real and tested against live servers; the gaps are named.
 
-> **Last reviewed:** 2026-12-02 · **Target:** Navicat Premium 17 (the workflow, not the code)
+> **Last reviewed:** 2026-12-04 · **Target:** Navicat Premium 17 (the workflow, not the code)
 
-## Headline numbers (2026-12-02)
+## Headline numbers (2026-12-05)
 
 | Number | Value | Kind |
 |---|---|---|
-| Navicat feature catalog coverage | **193 / 225 (85.8%)** | measured (`cargo xtask parity` → [`docs/parity-checklist.md`](docs/parity-checklist.md)) |
-| Commands | 239 registered ids | measured (`cargo xtask parity`: 46 commands beyond the catalog) |
-| Engines with a live driver | **6** (SQLite, PostgreSQL, MySQL/MariaDB, SQL Server, Redis, MongoDB) | measured: catalogs, queries, edits, transfer, sync and backup run against the SQL engines; Redis and MongoDB add console, catalog browse and read-only grid |
+| Navicat feature catalog coverage | **204 / 226 (90.3%)** | measured (`cargo xtask parity` → [`docs/parity-checklist.md`](docs/parity-checklist.md)) |
+| Commands | 249 registered ids | measured (`cargo xtask parity`: 45 commands beyond the catalog) |
+| Engines with a live driver | **6** (SQLite, PostgreSQL, MySQL/MariaDB, SQL Server, Redis, MongoDB) | measured: catalogs, queries, edits, transfer, sync and backup run against the SQL engines; Redis and MongoDB add console, catalog browse, an editable grid (hash fields / documents), transfer-as-source and a command-script dump |
 | Engines catalogued but not implemented | 1 (Oracle) | named in the catalog, no driver |
-| Tests | 806 | measured (`cargo test --workspace`) |
-| Code | ~81,167 lines of Rust in 7 crates, 2 apps and xtask | measured (`wc -l` over every `.rs`) |
+| Tests | 890 | measured (`cargo test --workspace -- --list`) |
+| Code | ~84,510 lines of Rust in 7 crates, 2 apps and xtask | measured (`wc -l` over every `.rs`) |
 | Surfaces over the same registry | 5 (ribbon/menus, command palette, CLI, control channel, MCP) | measured |
 
 **Why alpha:** the eight core workflows — connect, browse, query, edit, design, transfer, sync,
@@ -36,7 +36,7 @@ against a live server on this machine (see the gaps).
 | Automation | 82% | jobs, schedules, run log, in-app tick and `job serve`, failure webhooks, editable chains; no remote agent |
 | Monitoring | 56% | process list, status, variables, dashboard; no locks, replication or alerts |
 | Privileges | 78% | users, grants, create/drop, password, grant/revoke; no audit report |
-| Reports and modeler | 50% | aggregates, charts, pivot, ER diagram and SVG export; no report designer, no BI dashboard |
+| Reports and modeler | 50% | aggregates, charts, pivot, ER diagram with saved manual layout and SVG export; no report designer, no BI dashboard |
 | Import and export | 73% | CSV, JSON, `.sql`, Excel (xlsx in/out), data generation, mapping wizard; no XML or DBF |
 | Platform | 33% | native app, MCP, CLI and themes; no control-channel parity in the UI checklist, no localisation, no Windows or Linux build made here |
 
@@ -45,16 +45,17 @@ against a live server on this machine (see the gaps).
 | Milestone | State | What it means |
 |---|---|---|
 | M1 Skeleton | done | layered workspace, error type, cell type, dialect quoting, DDL, edit plans, structure diff, ER layout |
-| M2 Drivers | done | SQLite, PostgreSQL and MySQL: catalog introspection, typed results, server info, monitor, privileges, DDL, table rebuild; SQL Server (tiberius), Redis and MongoDB: connect, catalog browse, read-only grid, command console |
+| M2 Drivers | done | SQLite, PostgreSQL and MySQL: catalog introspection, typed results, server info, monitor, privileges, DDL, table rebuild; SQL Server (tiberius), Redis and MongoDB: connect, catalog browse, grid edits, command console |
 | M3 Engine | done | `Session`, 239 commands, the Navicat catalog, parity measurement, jobs, data generation, reports, profiles, keychain, SSH tunnel |
 | M4 Surfaces | done | desktop app, CLI, MCP server, JSON control channel |
-| M5 Verification | in progress | 806 tests; live runs against SQLite, PostgreSQL, MySQL 8.4 (portable server; the Homebrew binary is ICU-broken and was left alone), and Redis/MongoDB scratch servers; SQL Server's live battery awaits its first CI run |
+| M5 Verification | in progress | 834 tests; live runs against SQLite, PostgreSQL, MySQL 8.4 (portable server; the Homebrew binary is ICU-broken and was left alone), and Redis/MongoDB scratch servers; SQL Server's live battery awaits its first CI run |
 | M6 Breadth | done | SQL Server, Redis and MongoDB drivers (gaps.md §9), live batteries, CI `live-engines` job |
 
 ## Progress log
 
 | Date | Change |
 |---|---|---|
+| 2026-12-05 | `tools.schemaAnalysis` (gaps.md §12): one pass over the cached catalog — no new queries — reports tables without a primary key, foreign-key columns without a leading index, and tables with neither a key nor an index. A rowid `INTEGER PRIMARY KEY` counts as a key, not as a missing index. Parity 204/226 (90.3%), 249 commands, 893 tests. |
 | 2026-12-04 | Writes bind their values (gaps.md §13): grid apply, imports (append and upsert), the transfer, sync in both directions plus the delete half, data generation and the speed probe carry a statement's placeholders beside its values (`nook_model::Bound`) into `Driver::run_prepared`. PostgreSQL's bind adapter learned that an empty string is not NULL and sends `Bytes` in bytea's own text form; its write path now uses `execute`, so `affected` is real and an edit matching no row is still refused. Previews, dumps, exports and the saved datagen script stay literal SQL, built from the same internal statement walker. Measured on 2,000 single-row inserts into PostgreSQL 14: 237 ms literal, 215 ms bound. 890 tests, 248 commands, 203/226 (89.8%). |
 | 2026-12-03 | Quick wins (gaps.md §12): `conn.settingsFile` exports connections to one JSON bundle with credential-named fields dropped and named, and imports one — all-or-nothing validation, `overwrite` behind `confirm`; `tools.exportDbf` writes dBASE III beside the reader (all fields text, over-wide values refused, unique ten-byte names); `platform.windows`/`platform.linux` report the CI runner and release target each is built and tested on; `diagram.exportPdf` prints the saved diagram on one A4 landscape page, shrinks a label that would overflow, and refuses non-Latin-1 labels — with an `Export PDF` button beside `Export SVG`. 203/226 (89.8%), 248 commands, 866 tests. |
 | 2026-12-03 | Data type colours (gaps.md §12). `data.typeColors` reads, sets and resets one theme token per data type class — number, date, boolean, json, blob — and the grid paints each cell in its class's colour — a user can set numbers to `accent`, dates to `ok`, booleans to `warn` and JSON to `error`. The class comes from the declared type first (SQLite reports a `boolean` or a `date` as an integer or text) and from the value for a computed column. Blobs keep `info` and plain columns body text by default, so a grid looks unchanged until a colour is picked; a selected cell paints in body text because the class colours do not clear 4.5:1 on `selection_strong`. Every class colour clears the floor on the hover fill too; the light `ok` token moved one step darker (4.41:1 -> 4.78:1 on `hover`) to get there. Stored in `profiles.json` under `type_colors`, read back on start, and edited from one Preferences card. 5 tests; parity 198/226 (87.6%), 243 commands. |
