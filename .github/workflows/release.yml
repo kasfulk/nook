@@ -37,6 +37,12 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # rust-toolchain.toml pins `channel = "1.95"`, so cargo builds with the
+      # `1.95-<host>` toolchain rather than the `1.95.0` one installed above. The
+      # cross target has to be present in the toolchain cargo actually uses.
+      - name: Target for the pinned toolchain
+        run: rustup target add ${{ matrix.target }}
+
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.target }}
