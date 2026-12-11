@@ -106,5 +106,5 @@ First public release. Nook is a Navicat-style database workbench for SQLite, Pos
 - CLI with the full command surface: `tables`, `sql`, `dump`, `transfer`, `sync`, `backup`, `restore`, `job`, `import` (CSV/JSON/Excel), `export` (CSV/JSON/SQL/Markdown).
 
 [Unreleased]: https://github.com/kasfulk/nook/compare/v0.2.0...HEAD
-[0.2.0]: https://github.com/kasfulk/nook/compare/942f4f9acaa11d1a4cdd8f48b6767ba97de3c17c...v0.2.0
-[0.1.0]: https://github.com/kasfulk/nook/compare/f55b863e09e9a74a3964e18c465d83a5222b4e8d...942f4f9acaa11d1a4cdd8f48b6767ba97de3c17c
+[0.2.0]: https://github.com/kasfulk/nook/compare/92ceb91401287042b1364d700e0d8a4c468d22a4...v0.2.0
+[0.1.0]: https://github.com/kasfulk/nook/compare/f55b863e09e9a74a3964e18c465d83a5222b4e8d...92ceb91401287042b1364d700e0d8a4c468d22a4
