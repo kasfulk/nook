@@ -31,22 +31,29 @@ command, shared by all surfaces.
 |---|---|
 | ![Query editor](docs/screenshots/query-editor.png) | ![Server monitor](docs/screenshots/monitor.png) |
 
-## Quick start
+## Install
 
-Prebuilt binaries for macOS (Apple Silicon and Intel), Linux and Windows are on the
-[Releases](https://github.com/kasfulk/nook/releases) page, with `checksums.txt` beside them.
-On macOS, Homebrew installs both binaries:
+macOS, via Homebrew — the tap lives at
+[kasfulk/homebrew-nook](https://github.com/kasfulk/homebrew-nook):
 
 ```sh
-brew install kasfulk/nook/nook
-
-nook --demo           # the desktop app, on a sample SQLite database
-nook-cli help         # the same surface from a shell
+brew install kasfulk/nook/nook   # both nook and nook-cli
+brew upgrade nook                # after a later release
 ```
+
+Prebuilt archives for macOS (Apple Silicon and Intel), Linux and Windows are on the
+[Releases](https://github.com/kasfulk/nook/releases) page, with `checksums.txt` beside them.
 
 The macOS archives are not signed, so a browser download carries the quarantine mark: after
 unpacking, clear it once with `xattr -d com.apple.quarantine nook nook-cli`. The Linux tarball
 needs `libwayland-client` and `libxkbcommon`.
+
+## Quick start
+
+```sh
+nook --demo           # the desktop app, on a sample SQLite database
+nook-cli help         # the same surface from a shell
+```
 
 Building from source needs Rust 1.95 or newer (`rustup`). `ssh` is needed for tunneled connections,
 and `pg_dump`/`mysqldump` only for those backup types.
