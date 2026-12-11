@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
 ### Added
 - The trigger / function / sequence editors have a surface: one modal behind `ui.objectEditor` and
   the Design toolbar lists what the connection already has from the catalog cache, previews the
@@ -103,5 +105,6 @@ First public release. Nook is a Navicat-style database workbench for SQLite, Pos
 - AI chat across seven providers (OpenAI, Anthropic, DeepSeek, Kimi, GLM, Ollama, vLLM) with `@table` expansion and keychain-stored API keys.
 - CLI with the full command surface: `tables`, `sql`, `dump`, `transfer`, `sync`, `backup`, `restore`, `job`, `import` (CSV/JSON/Excel), `export` (CSV/JSON/SQL/Markdown).
 
-[Unreleased]: https://github.com/kasfulk/nook/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/kasfulk/nook/compare/f55b863e09e9a74a3964e18c465d83a5222b4e8d...v0.1.0
+[Unreleased]: https://github.com/kasfulk/nook/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/kasfulk/nook/compare/942f4f9acaa11d1a4cdd8f48b6767ba97de3c17c...v0.2.0
+[0.1.0]: https://github.com/kasfulk/nook/compare/f55b863e09e9a74a3964e18c465d83a5222b4e8d...942f4f9acaa11d1a4cdd8f48b6767ba97de3c17c

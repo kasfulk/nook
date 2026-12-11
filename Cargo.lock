@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "nook"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "nook-core",
@@ -2831,7 +2831,7 @@ dependencies = [
 
 [[package]]
 name = "nook-ai"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nook-core",
  "nook-model",
@@ -2841,7 +2841,7 @@ dependencies = [
 
 [[package]]
 name = "nook-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nook-core",
  "nook-drivers",
@@ -2853,7 +2853,7 @@ dependencies = [
 
 [[package]]
 name = "nook-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2861,7 +2861,7 @@ dependencies = [
 
 [[package]]
 name = "nook-drivers"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bson",
  "calamine",
@@ -2885,7 +2885,7 @@ dependencies = [
 
 [[package]]
 name = "nook-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nook-ai",
  "nook-core",
@@ -2899,7 +2899,7 @@ dependencies = [
 
 [[package]]
 name = "nook-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nook-core",
  "nook-engine",
@@ -2908,7 +2908,7 @@ dependencies = [
 
 [[package]]
 name = "nook-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nook-core",
  "serde",
@@ -2917,7 +2917,7 @@ dependencies = [
 
 [[package]]
 name = "nook-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -6083,7 +6083,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nook-drivers",
  "nook-engine",

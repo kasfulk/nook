@@ -38,7 +38,7 @@ against a live server on this machine (see the gaps).
 | Privileges | 78% | users, grants, create/drop, password, grant/revoke; no audit report |
 | Reports and modeler | 50% | aggregates, charts, pivot, ER diagram with saved manual layout and SVG export; no report designer, no BI dashboard |
 | Import and export | 73% | CSV, JSON, `.sql`, Excel (xlsx in/out), data generation, mapping wizard; no XML or DBF |
-| Platform | 33% | native app, MCP, CLI and themes; no control-channel parity in the UI checklist, no localisation, no Windows or Linux build made here |
+| Platform | 33% | native app, MCP, CLI and themes; no control-channel parity in the UI checklist, no localisation; Windows and Linux binaries ship in the releases, unsigned |
 
 ## Milestones
 

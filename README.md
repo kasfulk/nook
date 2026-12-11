@@ -33,9 +33,23 @@ command, shared by all surfaces.
 
 ## Quick start
 
-Requires Rust 1.95 or newer (`rustup`). macOS is fully supported; Linux and Windows build from the
-same source and are covered by the CI matrix. `ssh` is needed for tunneled connections, and
-`pg_dump`/`mysqldump` only for those backup types.
+Prebuilt binaries for macOS (Apple Silicon and Intel), Linux and Windows are on the
+[Releases](https://github.com/kasfulk/nook/releases) page, with `checksums.txt` beside them.
+On macOS, Homebrew installs both binaries:
+
+```sh
+brew install kasfulk/nook/nook
+
+nook --demo           # the desktop app, on a sample SQLite database
+nook-cli help         # the same surface from a shell
+```
+
+The macOS archives are not signed, so a browser download carries the quarantine mark: after
+unpacking, clear it once with `xattr -d com.apple.quarantine nook nook-cli`. The Linux tarball
+needs `libwayland-client` and `libxkbcommon`.
+
+Building from source needs Rust 1.95 or newer (`rustup`). `ssh` is needed for tunneled connections,
+and `pg_dump`/`mysqldump` only for those backup types.
 
 ```sh
 git clone https://github.com/kasfulk/nook.git
