@@ -9,6 +9,8 @@ use nook_core::{Error, Result};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -69,9 +71,9 @@ fn format_float(f: f64) -> String {
     }
 }
 
-fn xml_escape(s: &str) -> String {
+fn xml_escape(s: &str, cell_text: bool) -> String {
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
+    for (offset, c) in s.char_indices() {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -79,10 +81,20 @@ fn xml_escape(s: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
             '\r' => out.push_str("&#13;"),
+            // SpreadsheetML decodes _xHHHH_ inside cell text. Escape the literal leading
+            // underscore, continuing at the next character to cover adjacent or shared prefixes.
+            '_' if cell_text && has_excel_escape(s, offset) => out.push_str("_x005F_"),
             _ => out.push(c),
         }
     }
     out
+}
+
+fn has_excel_escape(s: &str, offset: usize) -> bool {
+    matches!(
+        s.as_bytes().get(offset..offset + 7),
+        Some([b'_', b'x', digits @ .., b'_']) if digits.iter().all(u8::is_ascii_hexdigit)
+    )
 }
 
 /// Column letter for a 0-based index: 0 -> A, 25 -> Z, 26 -> AA.
@@ -207,7 +219,7 @@ fn worksheet_xml(rows: &[Vec<String>]) -> String {
                 body.push_str(" s=\"1\"");
             }
             body.push_str(" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
-            body.push_str(&xml_escape(cell));
+            body.push_str(&xml_escape(cell, true));
             body.push_str("</t></is></c>");
         }
         body.push_str("</row>");
@@ -267,7 +279,7 @@ fn write_zip(file: File, sheets: &[Sheet<'_>]) -> Result<File> {
         let part = format!("worksheets/sheet{number}.xml");
         workbook.push_str(&format!(
             "<sheet name=\"{}\" sheetId=\"{number}\" r:id=\"rId{number}\"/>",
-            xml_escape(sheet.name)
+            xml_escape(sheet.name, false)
         ));
         content_types.push_str(&format!(
             "<Override PartName=\"/xl/{part}\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
@@ -305,14 +317,14 @@ fn write_part(zip: &mut zip::ZipWriter<File>, name: &str, xml: &str) -> Result<(
 fn stage_file(path: &Path) -> Result<(PathBuf, File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut options = File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
     for _ in 0..16 {
         let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
         let temporary = parent.join(format!(".nook-xlsx-{}-{sequence}.tmp", std::process::id()));
-        match File::options()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
+        match options.open(&temporary) {
             Ok(file) => return Ok((temporary, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -329,6 +341,25 @@ fn stage_file(path: &Path) -> Result<(PathBuf, File)> {
     )))
 }
 
+#[cfg(unix)]
+fn restrict_replacement_permissions(file: &File, path: &Path) -> Result<()> {
+    let previous = match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => metadata.permissions().mode(),
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io(format!("inspect {}: {e}", path.display()))),
+    };
+    // Keep a stricter existing owner mode without reopening the private staging file to a group
+    // or assuming the replacement inode has the old file's ACL.
+    let staged = file
+        .metadata()
+        .map_err(|e| Error::io(format!("inspect staged xlsx: {e}")))?
+        .permissions()
+        .mode();
+    file.set_permissions(fs::Permissions::from_mode(staged & previous & 0o600))
+        .map_err(|e| Error::io(format!("set permissions for {}: {e}", path.display())))
+}
+
 /// Finalise the new workbook before replacing the destination.
 pub fn write_sheets(path: impl AsRef<Path>, sheets: &[Sheet<'_>]) -> Result<()> {
     validate_sheet_names(sheets.iter().map(|sheet| sheet.name))?;
@@ -336,6 +367,8 @@ pub fn write_sheets(path: impl AsRef<Path>, sheets: &[Sheet<'_>]) -> Result<()> 
     let path = path.as_ref();
     let (temporary, file) = stage_file(path)?;
     let result = write_zip(file, sheets).and_then(|file| {
+        #[cfg(unix)]
+        restrict_replacement_permissions(&file, path)?;
         file.sync_all()
             .map_err(|e| Error::io(format!("finish {}: {e}", temporary.display())))?;
         // Close the handle before publication, including on Windows.
@@ -395,6 +428,107 @@ mod tests {
         let rows = read_rows(&path).expect("read");
         assert_eq!(rows, vec![vec!["a", "b", "c"], vec!["1", "", "3"]]);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn literal_excel_escapes_round_trip_in_headers_and_values() {
+        let target =
+            std::env::temp_dir().join(format!("nook-xlsx-escapes-{}.xlsx", std::process::id()));
+        let labels = [
+            "_x0041_",
+            "日本語 _x00e9_",
+            "_x0041__x0042_",
+            "_x005F_x0041_",
+            "__x0041__",
+            "_X0041_",
+        ];
+        let values = [
+            "😀 _xd83d__xdcf7_",
+            "__x005f_",
+            "_x000d__x000a_",
+            "_x0041_x0042_",
+            "_x00GG_",
+            "€ & < _x0041",
+        ];
+        let expected: Vec<Vec<String>> = [labels, values]
+            .into_iter()
+            .map(|row| row.into_iter().map(str::to_owned).collect())
+            .collect();
+        write_sheets(
+            &target,
+            &[Sheet {
+                name: "Labels _x0041_ & values",
+                rows: &expected,
+            }],
+        )
+        .expect("write literal escapes");
+        assert_eq!(read_rows(&target).expect("read literal escapes"), expected);
+        {
+            let book =
+                Xlsx::new(File::open(&target).expect("open workbook")).expect("read workbook");
+            assert_eq!(book.sheet_names(), ["Labels _x0041_ & values"]);
+            let mut zip = zip::ZipArchive::new(File::open(&target).expect("open package"))
+                .expect("read package");
+            let mut xml = String::new();
+            zip.by_name("xl/worksheets/sheet1.xml")
+                .expect("worksheet")
+                .read_to_string(&mut xml)
+                .expect("read worksheet");
+            assert!(xml.contains("日本語 _x005F_x00e9_"));
+            assert!(xml.contains("_x005F_x0041__x005F_x0042_"));
+            assert!(xml.contains("_x005F_x0041_x005F_x0042_"));
+            assert!(xml.contains("__x005F_x0041__"));
+        }
+        fs::remove_file(&target).expect("remove fixture workbook");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_unix_staging_and_replacement_never_widen_access() {
+        let dir = std::env::temp_dir().join(format!("nook-xlsx-private-{}", std::process::id()));
+        fs::create_dir(&dir).expect("create private workbook fixture directory");
+        let output = dir.join("report.xlsx");
+        let (staged_path, staged) = stage_file(&output).expect("stage workbook");
+        assert_eq!(
+            staged
+                .metadata()
+                .expect("staged metadata")
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+        drop(staged);
+        fs::remove_file(staged_path).expect("remove empty staged fixture");
+
+        let mut old = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&output)
+            .expect("create private sentinel");
+        old.set_permissions(fs::Permissions::from_mode(0o600))
+            .expect("set sentinel mode");
+        old.write_all(b"prior report")
+            .expect("write private sentinel");
+        drop(old);
+        let rows = [vec!["private report".to_owned()]];
+        write_rows(&output, &rows).expect("replace private sentinel");
+        assert_eq!(
+            fs::metadata(&output).expect("mode").permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(read_rows(&output).expect("read replacement"), rows);
+
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o400))
+            .expect("set stricter existing mode");
+        write_rows(&output, &rows).expect("replace while keeping stricter owner permissions");
+        assert_eq!(
+            fs::metadata(&output).expect("mode").permissions().mode() & 0o777,
+            0o400
+        );
+        fs::remove_file(&output).expect("remove fixture workbook");
+        fs::remove_dir(&dir).expect("remove fixture directory");
     }
 
     #[test]
@@ -467,7 +601,7 @@ mod tests {
         let prior = dir.join("previous.xlsx");
         write_rows(&prior, &[vec!["original".into()]]).expect("write prior workbook");
         let previous_bytes = fs::read(&prior).expect("prior bytes");
-        assert!(write_rows(&prior, &[vec!["invalid text".into()]]).is_err());
+        assert!(write_rows(&prior, &[vec!["invalid\0text".into()]]).is_err());
         assert_eq!(
             fs::read(&prior).expect("preserved workbook"),
             previous_bytes
