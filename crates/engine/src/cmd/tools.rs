@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use nook_core::{quote_ident, quote_qualified, Dialect, Error, Result, Value};
-use nook_model::{ddl, TableKind};
+use nook_drivers::xlsx;
+use nook_model::{ddl, ResultSet, TableKind};
 use serde_json::json;
 
 use crate::cmd::{dialect_name, run_sql};
@@ -27,7 +28,8 @@ pub fn commands() -> Vec<CommandSpec> {
         CommandSpec::new("tools.importSql", "Run a .sql file", "Tools", import_sql)
             .params(r#"{"path":"~/data/seed.sql"}"#),
         CommandSpec::new("tools.exportExcel", "Export a query result to Excel", "Tools", export_excel)
-            .params(r#"{"sql":"select * from users","path":"~/exports/users.xlsx"}"#),
+            .params(r#"{"sheets":[{"name":"Users","sql":"select * from users"},{"name":"Total","sql":"select count(*) from users"}],"path":"~/exports/users.xlsx"}"#)
+            .help("Styled headers and text cells. Pass either sql for the original Sheet1 export or sheets with a name and one query per entry, all on the selected connection."),
         CommandSpec::new("tools.exportDbf", "Export a query result to DBF", "Tools", export_dbf)
             .params(r#"{"sql":"select * from users","path":"~/exports/users.dbf"}"#)
             .help("dBASE III: all columns become text fields, as wide as the widest value. Cells over 254 bytes are refused rather than truncated."),
@@ -850,30 +852,150 @@ fn import_excel(session: &mut Session, p: &Params) -> Result<serde_json::Value> 
 
 fn export_excel(session: &mut Session, p: &Params) -> Result<serde_json::Value> {
     let index = session.resolve_conn(p)?;
-    let sql = p
-        .str_opt("sql")
-        .ok_or_else(|| Error::config("pass \"sql\""))?;
-    let result = run_sql(session, index, &sql, None)?;
-    let mut rows: Vec<Vec<String>> = vec![result.columns.clone()];
-    for row in &result.rows {
-        // as_text is the round-trip method: NULL must export as an empty cell, not "NULL".
-        rows.push(row.iter().map(|v| v.as_text()).collect());
-    }
     let path = crate::cmd::grid::expand(
         &p.str_opt("path")
             .unwrap_or_else(|| format!("exports/query-{}.xlsx", crate::jobs::now())),
         &session.home,
     );
+    let result = match p.get("sheets") {
+        Some(sheets) => {
+            if p.has("sql") {
+                return Err(Error::config(
+                    "pass either \"sql\" or \"sheets\" for an Excel export",
+                ));
+            }
+            export_excel_sheets(session, index, &path, sheets)?
+        }
+        None => export_excel_single(session, index, &path, p)?,
+    };
+    session.log(Level::Success, format!("exported to {}", path.display()));
+    Ok(result)
+}
+
+fn export_excel_single(
+    session: &mut Session,
+    index: usize,
+    path: &std::path::Path,
+    p: &Params,
+) -> Result<serde_json::Value> {
+    let sql = p
+        .str_opt("sql")
+        .ok_or_else(|| Error::config("pass \"sql\""))?;
+    let result = run_sql(session, index, &sql, None)?;
+    let row_count = result.row_count();
+    let rows = excel_rows(result);
+    prepare_excel_output(path)?;
+    xlsx::write_rows(path, &rows)?;
+    Ok(json!({"path": path.to_string_lossy(), "rows": row_count, "format": "xlsx"}))
+}
+
+fn excel_rows(result: ResultSet) -> Vec<Vec<String>> {
+    let mut rows = Vec::with_capacity(result.rows.len() + 1);
+    rows.push(result.columns);
+    // Keep the legacy text conversion, including a blank cell for NULL.
+    rows.extend(
+        result
+            .rows
+            .iter()
+            .map(|row| row.iter().map(Value::as_text).collect()),
+    );
+    rows
+}
+
+fn prepare_excel_output(path: &std::path::Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| Error::io(format!("create {}: {e}", parent.display())))?;
     }
-    nook_drivers::xlsx::write_rows(&path, &rows)?;
-    session.log(Level::Success, format!("exported to {}", path.display()));
+    Ok(())
+}
+
+fn excel_queries(value: &serde_json::Value) -> Result<Vec<(&str, &str)>> {
+    let input = value
+        .as_array()
+        .filter(|entries| !entries.is_empty() && entries.len() <= xlsx::MAX_SHEETS)
+        .ok_or_else(|| {
+            Error::config(format!(
+                "\"sheets\" must be an array containing 1 to {} sheet objects",
+                xlsx::MAX_SHEETS
+            ))
+        })?;
+    let mut queries = Vec::with_capacity(input.len());
+    for (index, entry) in input.iter().enumerate() {
+        let name = entry.get("name").and_then(serde_json::Value::as_str);
+        let sql = entry.get("sql").and_then(serde_json::Value::as_str);
+        let (Some(name), Some(sql)) = (name, sql) else {
+            return Err(Error::config(format!(
+                "\"sheets\" entry {} needs string \"name\" and \"sql\" fields",
+                index + 1
+            )));
+        };
+        if nook_drivers::split_script(sql).len() != 1 {
+            return Err(Error::config(format!(
+                "Excel sheet {name:?} must have one query"
+            )));
+        }
+        queries.push((name, sql));
+    }
+    xlsx::validate_sheet_names(queries.iter().map(|&(name, _)| name))?;
+    Ok(queries)
+}
+
+fn export_excel_sheets(
+    session: &mut Session,
+    index: usize,
+    path: &std::path::Path,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    // Each result is bounded by the session. Also cap total retained cells and text so adding
+    // sheets cannot multiply memory use by the full sheet limit.
+    const MAX_CELLS: usize = 2_000_000;
+    let queries = excel_queries(params)?;
+    let mut data = Vec::with_capacity(queries.len());
+    let mut summary = Vec::with_capacity(queries.len());
+    let (mut cell_count, mut text_bytes, mut row_count) = (0_usize, 0_usize, 0_usize);
+    for (name, sql) in queries {
+        let result = run_sql(session, index, sql, None)?;
+        if !result.is_tabular() || result.truncated {
+            return Err(Error::config(format!(
+                "Excel sheet {name:?} needs a tabular result within the session's row limit"
+            )));
+        }
+        let rows = result.row_count();
+        cell_count = result.rows.iter().fold(
+            cell_count.saturating_add(result.columns.len()),
+            |count, row| count.saturating_add(row.len()),
+        );
+        if cell_count > MAX_CELLS {
+            return Err(Error::config(
+                "Excel workbook exceeds the 2,000,000-cell limit",
+            ));
+        }
+        let sheet_rows = excel_rows(result);
+        text_bytes = sheet_rows
+            .iter()
+            .flatten()
+            .fold(text_bytes, |size, cell| size.saturating_add(cell.len()));
+        if text_bytes > xlsx::MAX_WORKBOOK_TEXT_BYTES {
+            return Err(Error::config(
+                "Excel workbook exceeds the 64 MiB text limit",
+            ));
+        }
+        row_count += rows;
+        summary.push(json!({"name": name, "rows": rows}));
+        data.push((name, sheet_rows));
+    }
+    let sheets: Vec<_> = data
+        .iter()
+        .map(|(name, rows)| xlsx::Sheet { name, rows })
+        .collect();
+    prepare_excel_output(path)?;
+    xlsx::write_sheets(path, &sheets)?;
     Ok(json!({
         "path": path.to_string_lossy(),
-        "rows": result.row_count(),
+        "rows": row_count,
         "format": "xlsx",
+        "sheets": summary,
     }))
 }
 

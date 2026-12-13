@@ -521,7 +521,7 @@ const ENTRIES: &[(&str, &str, &str, &str)] = &[
         "Import/Export",
         "tools.exportExcel",
         "Export to Excel",
-        "query result as a plain one-sheet workbook",
+        "query results as a workbook with styled headers and one or more sheets",
     ),
     (
         "Import/Export",
