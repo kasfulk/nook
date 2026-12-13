@@ -64,8 +64,9 @@ Still open: `job.agent`, deploying jobs to another machine.
 
 Shipped: `tools.importExcel` reads the first sheet of an `.xlsx` (calamine) through the same
 `load_rows` path as CSV — `columnMapping`, `create_table` and `max_rows` behave identically — and
-`tools.exportExcel` writes a query result as a plain one-sheet workbook. Still open: styles,
-multi-sheet output and `.xls` (legacy binary) input.
+`tools.exportExcel` writes one or more query results to an XLSX workbook with styled headers.
+Pass `sql` for the original single sheet or `sheets` with a name and query for each sheet.
+Still open: `.xls` (legacy binary) input.
 
 ## 7. ~~Cancelling a running statement, and painting it~~ — done
 
